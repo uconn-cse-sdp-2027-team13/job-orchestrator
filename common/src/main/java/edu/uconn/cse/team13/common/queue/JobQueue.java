@@ -26,4 +26,9 @@ public interface JobQueue {
 
     /** Reclaims pending entries that have been idle for at least {@code minimumIdleTime}. */
     List<QueuedJob> reclaimStale(Duration minimumIdleTime, int limit);
+
+    /** Returns {@code true} if the underlying queue broker is reachable. */
+    default boolean isHealthy() {
+        return true;
+    }
 }

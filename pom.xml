@@ -29,6 +29,7 @@
         <h2.version>2.3.232</h2.version>
         <fabric8.version>7.3.1</fabric8.version>
         <aws.sdk.version>2.25.60</aws.sdk.version>
+        <jackson.version>2.19.0</jackson.version>
 
         <!-- Maven plugin versions -->
         <maven-compiler-plugin.version>3.13.0</maven-compiler-plugin.version>
@@ -56,6 +57,11 @@
             <dependency>
                 <groupId>edu.uconn.cse.team13</groupId>
                 <artifactId>scheduler</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>edu.uconn.cse.team13</groupId>
+                <artifactId>producer</artifactId>
                 <version>${project.version}</version>
             </dependency>
 
@@ -116,6 +122,18 @@
                 <groupId>software.amazon.awssdk</groupId>
                 <artifactId>s3</artifactId>
                 <version>${aws.sdk.version}</version>
+            </dependency>
+
+            <!-- JSON serialization -->
+            <dependency>
+                <groupId>com.fasterxml.jackson.core</groupId>
+                <artifactId>jackson-databind</artifactId>
+                <version>${jackson.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.fasterxml.jackson.datatype</groupId>
+                <artifactId>jackson-datatype-jsr310</artifactId>
+                <version>${jackson.version}</version>
             </dependency>
 
             <!-- JUnit 5 BOM for testing -->

@@ -116,6 +116,16 @@ public final class RedisJobQueue implements JobQueue, AutoCloseable {
     }
 
     @Override
+    public boolean isHealthy() {
+        try {
+            return "PONG".equalsIgnoreCase(redis.ping());
+        } catch (RuntimeException ex) {
+            logger.warn("Redis health check failed", ex);
+            return false;
+        }
+    }
+
+    @Override
     public void close() {
         if (connection != null) {
             connection.close();

@@ -1,7 +1,12 @@
 package edu.uconn.cse.team13.common.repository;
 
+import edu.uconn.cse.team13.common.api.JobAttemptDto;
+import edu.uconn.cse.team13.common.api.JobListResponse;
+import edu.uconn.cse.team13.common.api.JobStatusResponse;
+import edu.uconn.cse.team13.common.api.PodEventDto;
 import edu.uconn.cse.team13.common.model.JobState;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -36,6 +41,41 @@ public interface JobRepository {
      */
     default Optional<JobState> findState(UUID jobId) {
         return Optional.empty();
+    }
+
+    /**
+     * Returns detailed job status and {@code file_progress} counts, or empty if not found.
+     */
+    default Optional<JobStatusResponse> findJobDetails(UUID jobId) {
+        return Optional.empty();
+    }
+
+    /**
+     * Returns the ordered {@code job_attempt} execution history for a job.
+     */
+    default List<JobAttemptDto> findAttempts(UUID jobId) {
+        return List.of();
+    }
+
+    /**
+     * Returns the ordered {@code pod_event} lifecycle history for a job.
+     */
+    default List<PodEventDto> findEvents(UUID jobId) {
+        return List.of();
+    }
+
+    /**
+     * Returns a paginated list of jobs, optionally filtered by {@code stateFilter}.
+     */
+    default JobListResponse listJobs(JobState stateFilter, int page, int size) {
+        return new JobListResponse(List.of(), page, size, 0, 0);
+    }
+
+    /**
+     * Returns {@code true} if the underlying database is reachable.
+     */
+    default boolean isHealthy() {
+        return true;
     }
 }
 

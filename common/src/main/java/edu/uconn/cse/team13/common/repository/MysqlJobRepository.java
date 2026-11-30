@@ -1,5 +1,11 @@
 package edu.uconn.cse.team13.common.repository;
 
+import edu.uconn.cse.team13.common.api.FileProgressDto;
+import edu.uconn.cse.team13.common.api.JobAttemptDto;
+import edu.uconn.cse.team13.common.api.JobListResponse;
+import edu.uconn.cse.team13.common.api.JobStatusResponse;
+import edu.uconn.cse.team13.common.api.JobSummaryDto;
+import edu.uconn.cse.team13.common.api.PodEventDto;
 import edu.uconn.cse.team13.common.model.JobState;
 
 import javax.sql.DataSource;
@@ -7,6 +13,10 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -164,6 +174,219 @@ public final class MysqlJobRepository implements JobRepository {
         } catch (SQLException ex) {
             throw new IllegalStateException("Failed to find state for jobId=" + id, ex);
         }
+    }
+
+    @Override
+    public Optional<JobStatusResponse> findJobDetails(UUID jobId) {
+        Objects.requireNonNull(jobId, "jobId must not be null");
+        String id = jobId.toString();
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     """
+                     SELECT job_id, file_name, file_path, state, attempt_count, max_attempts,
+                            k8s_job_name, created_at, started_at, finished_at, updated_at, last_error
+                     FROM job
+                     WHERE job_id = ?
+                     """)) {
+            statement.setString(1, id);
+            try (ResultSet rs = statement.executeQuery()) {
+                if (!rs.next()) {
+                    return Optional.empty();
+                }
+                List<FileProgressDto> progress = findFileProgress(connection, id);
+                return Optional.of(new JobStatusResponse(
+                        UUID.fromString(rs.getString("job_id")),
+                        rs.getString("file_name"),
+                        rs.getString("file_path"),
+                        JobState.valueOf(rs.getString("state")),
+                        nullableInt(rs, "attempt_count"),
+                        nullableInt(rs, "max_attempts"),
+                        rs.getString("k8s_job_name"),
+                        nullableInstant(rs, "created_at"),
+                        nullableInstant(rs, "started_at"),
+                        nullableInstant(rs, "finished_at"),
+                        nullableInstant(rs, "updated_at"),
+                        rs.getString("last_error"),
+                        progress));
+            }
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to find job details for jobId=" + id, ex);
+        }
+    }
+
+    @Override
+    public List<JobAttemptDto> findAttempts(UUID jobId) {
+        Objects.requireNonNull(jobId, "jobId must not be null");
+        String id = jobId.toString();
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     """
+                     SELECT attempt_id, attempt_number, pod_name, node_name,
+                            started_at, ended_at, exit_code, failure_reason
+                     FROM job_attempt
+                     WHERE job_id = ?
+                     ORDER BY attempt_number ASC, attempt_id ASC
+                     """)) {
+            statement.setString(1, id);
+            try (ResultSet rs = statement.executeQuery()) {
+                List<JobAttemptDto> attempts = new ArrayList<>();
+                while (rs.next()) {
+                    attempts.add(new JobAttemptDto(
+                            rs.getLong("attempt_id"),
+                            rs.getInt("attempt_number"),
+                            rs.getString("pod_name"),
+                            rs.getString("node_name"),
+                            nullableInstant(rs, "started_at"),
+                            nullableInstant(rs, "ended_at"),
+                            nullableInt(rs, "exit_code"),
+                            rs.getString("failure_reason")));
+                }
+                return attempts;
+            }
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to find attempts for jobId=" + id, ex);
+        }
+    }
+
+    @Override
+    public List<PodEventDto> findEvents(UUID jobId) {
+        Objects.requireNonNull(jobId, "jobId must not be null");
+        String id = jobId.toString();
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     """
+                     SELECT event_id, pod_name, event_type, pod_phase, message, observed_at
+                     FROM pod_event
+                     WHERE job_id = ?
+                     ORDER BY observed_at ASC, event_id ASC
+                     """)) {
+            statement.setString(1, id);
+            try (ResultSet rs = statement.executeQuery()) {
+                List<PodEventDto> events = new ArrayList<>();
+                while (rs.next()) {
+                    events.add(new PodEventDto(
+                            rs.getLong("event_id"),
+                            rs.getString("pod_name"),
+                            rs.getString("event_type"),
+                            rs.getString("pod_phase"),
+                            rs.getString("message"),
+                            nullableInstant(rs, "observed_at")));
+                }
+                return events;
+            }
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to find pod events for jobId=" + id, ex);
+        }
+    }
+
+    @Override
+    public JobListResponse listJobs(JobState stateFilter, int page, int size) {
+        if (page < 0) {
+            throw new IllegalArgumentException("page must be non-negative");
+        }
+        if (size < 1) {
+            throw new IllegalArgumentException("size must be at least 1");
+        }
+
+        String whereClause = stateFilter == null ? "" : "WHERE state = ? ";
+        String countSql = "SELECT COUNT(*) FROM job " + whereClause;
+        String querySql =
+                "SELECT job_id, file_name, file_path, state, attempt_count, max_attempts, "
+                        + "k8s_job_name, created_at, started_at, finished_at, updated_at, last_error "
+                        + "FROM job "
+                        + whereClause
+                        + "ORDER BY created_at DESC, job_id ASC LIMIT ? OFFSET ?";
+
+        try (Connection connection = dataSource.getConnection()) {
+            long totalElements;
+            try (PreparedStatement countStmt = connection.prepareStatement(countSql)) {
+                if (stateFilter != null) {
+                    countStmt.setString(1, stateFilter.name());
+                }
+                try (ResultSet rs = countStmt.executeQuery()) {
+                    rs.next();
+                    totalElements = rs.getLong(1);
+                }
+            }
+
+            List<JobSummaryDto> jobs = new ArrayList<>();
+            try (PreparedStatement queryStmt = connection.prepareStatement(querySql)) {
+                int paramIndex = 1;
+                if (stateFilter != null) {
+                    queryStmt.setString(paramIndex++, stateFilter.name());
+                }
+                queryStmt.setInt(paramIndex++, size);
+                queryStmt.setInt(paramIndex, page * size);
+                try (ResultSet rs = queryStmt.executeQuery()) {
+                    while (rs.next()) {
+                        jobs.add(new JobSummaryDto(
+                                UUID.fromString(rs.getString("job_id")),
+                                rs.getString("file_name"),
+                                rs.getString("file_path"),
+                                JobState.valueOf(rs.getString("state")),
+                                nullableInt(rs, "attempt_count"),
+                                nullableInt(rs, "max_attempts"),
+                                rs.getString("k8s_job_name"),
+                                nullableInstant(rs, "created_at"),
+                                nullableInstant(rs, "started_at"),
+                                nullableInstant(rs, "finished_at"),
+                                nullableInstant(rs, "updated_at"),
+                                rs.getString("last_error")));
+                    }
+                }
+            }
+
+            int totalPages = totalElements == 0 ? 0 : (int) Math.ceil((double) totalElements / size);
+            return new JobListResponse(jobs, page, size, totalElements, totalPages);
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to list jobs", ex);
+        }
+    }
+
+    @Override
+    public boolean isHealthy() {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement("SELECT 1");
+             ResultSet rs = statement.executeQuery()) {
+            return rs.next();
+        } catch (SQLException ex) {
+            return false;
+        }
+    }
+
+    private static List<FileProgressDto> findFileProgress(Connection connection, String jobId) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                """
+                SELECT step, records_read, records_inserted, records_failed, checkpoint_offset, updated_at
+                FROM file_progress
+                WHERE job_id = ?
+                ORDER BY updated_at ASC, step ASC
+                """)) {
+            statement.setString(1, jobId);
+            try (ResultSet rs = statement.executeQuery()) {
+                List<FileProgressDto> progress = new ArrayList<>();
+                while (rs.next()) {
+                    progress.add(new FileProgressDto(
+                            rs.getString("step"),
+                            rs.getLong("records_read"),
+                            rs.getLong("records_inserted"),
+                            rs.getLong("records_failed"),
+                            rs.getLong("checkpoint_offset"),
+                            nullableInstant(rs, "updated_at")));
+                }
+                return progress;
+            }
+        }
+    }
+
+    private static Integer nullableInt(ResultSet rs, String column) throws SQLException {
+        Object value = rs.getObject(column);
+        return value == null ? null : ((Number) value).intValue();
+    }
+
+    private static Instant nullableInstant(ResultSet rs, String column) throws SQLException {
+        Timestamp timestamp = rs.getTimestamp(column);
+        return timestamp == null ? null : timestamp.toInstant();
     }
 
     private static boolean jobExists(Connection connection, String jobId) throws SQLException {
