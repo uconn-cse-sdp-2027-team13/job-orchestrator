@@ -17,12 +17,14 @@ import edu.uconn.cse.team13.producer.generator.CsvDataGenerator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -36,6 +38,7 @@ import java.util.UUID;
 public class ApiService {
 
     private static final Logger logger = LoggerFactory.getLogger(ApiService.class);
+    private static final int SUBMISSION_RETRY_BATCH_SIZE = 100;
 
     private final JobQueue queue;
     private final JobRepository repository;
@@ -81,9 +84,9 @@ public class ApiService {
 
     /**
      * Submits either an existing S3 object ({@code filePath}) or a synthetic CSV job
-     * ({@code recordCount}), registers {@code QUEUED} in MySQL, and publishes to Redis Streams.
+     * ({@code recordCount}), saves the job and publish intent, and attempts delivery to Redis Streams.
      */
-    public SubmitJobResponse submitJob(SubmitJobRequest request) {
+    public SubmitJobResponse submitJob(SubmitJobRequest request) throws FileNotFoundException {
         requireConfigured();
         if (request == null) {
             throw new IllegalArgumentException("Request body must not be null");
@@ -111,18 +114,17 @@ public class ApiService {
             fileName = (request.fileName() != null && !request.fileName().isBlank())
                     ? request.fileName().trim()
                     : "payments_" + jobId + ".csv";
-            filePath = fileName;
+            filePath = "api-jobs/" + jobId + "/input.csv";
             uploadSyntheticCsv(jobId, filePath, recordCount);
         } else {
             filePath = request.filePath().trim();
             fileName = (request.fileName() != null && !request.fileName().isBlank())
                     ? request.fileName().trim()
                     : extractFileName(filePath);
+            requireExistingObject(filePath);
         }
 
-        repository.createJob(jobId, fileName, filePath);
-
-        Instant submittedAt = Instant.now(clock);
+        Instant submittedAt = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
         JobMessage message = new JobMessage(
                 JobMessage.CURRENT_SCHEMA_VERSION,
                 jobId,
@@ -130,10 +132,35 @@ public class ApiService {
                 filePath,
                 submittedAt,
                 1);
-        String messageId = queue.publish(message);
+        repository.createJobWithSubmission(message);
 
-        logger.info("Submitted job jobId={}, filePath={}, messageId={}", jobId, filePath, messageId);
+        String messageId = null;
+        try {
+            messageId = deliverSubmission(message);
+        } catch (RuntimeException ex) {
+            logger.warn("Job {} saved for retry after delivery failed: {}", jobId, ex.getMessage());
+        }
         return new SubmitJobResponse(jobId, fileName, filePath, JobState.QUEUED, submittedAt, messageId);
+    }
+
+    void retryPendingSubmissions() {
+        try {
+            for (JobMessage message : repository.findPendingSubmissions(SUBMISSION_RETRY_BATCH_SIZE)) {
+                deliverSubmission(message);
+            }
+        } catch (RuntimeException ex) {
+            logger.warn("Could not deliver pending job submissions: {}", ex.getMessage());
+        }
+    }
+
+    private String deliverSubmission(JobMessage message) {
+        String messageId = queue.publishSubmission(message);
+        if (messageId == null) {
+            throw new IllegalStateException("Broker returned no message ID for jobId=" + message.jobId());
+        }
+        repository.removePendingSubmission(message.jobId());
+        logger.info("Published job jobId={}, messageId={}", message.jobId(), messageId);
+        return messageId;
     }
 
     public Optional<JobStatusResponse> getJobStatus(UUID jobId) {
@@ -175,6 +202,18 @@ public class ApiService {
         components.put("mysql", new ComponentHealth(mysqlUp ? "UP" : "DOWN"));
         components.put("redis", new ComponentHealth(redisUp ? "UP" : "DOWN"));
         return new HealthResponse(overall, components);
+    }
+
+    private void requireExistingObject(String filePath) throws FileNotFoundException {
+        boolean exists;
+        try {
+            exists = storage.exists(filePath);
+        } catch (IOException ex) {
+            throw new IllegalStateException("Failed to check input object: " + filePath, ex);
+        }
+        if (!exists) {
+            throw new FileNotFoundException("Input object not found: " + filePath);
+        }
     }
 
     private void uploadSyntheticCsv(UUID jobId, String objectKey, int recordCount) {

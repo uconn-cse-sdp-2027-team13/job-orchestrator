@@ -15,6 +15,11 @@ public interface JobQueue {
     /** Publishes a job and returns its broker-assigned message ID. */
     String publish(JobMessage message);
 
+    /** Publishes the initial submission once per job ID and returns the same ID on retry. */
+    default String publishSubmission(JobMessage message) {
+        throw new UnsupportedOperationException();
+    }
+
     /**
      * Reads at most the next job, waiting up to {@code blockTimeout} when no job is available.
      * A Redis Streams implementation should use a consumer group and preserve stream order.

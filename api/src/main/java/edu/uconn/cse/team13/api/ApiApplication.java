@@ -13,6 +13,9 @@ import org.slf4j.LoggerFactory;
 import javax.sql.DataSource;
 import java.io.IOException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Standalone entry point for the HTTP job submission and status query API.
@@ -20,6 +23,7 @@ import java.util.concurrent.CountDownLatch;
 public final class ApiApplication {
 
     private static final Logger logger = LoggerFactory.getLogger(ApiApplication.class);
+    private static final long SUBMISSION_RETRY_INTERVAL_SECONDS = 2;
 
     private ApiApplication() {
     }
@@ -43,11 +47,14 @@ public final class ApiApplication {
 
         ApiService service = new ApiService(queue, repository, storage, new CsvDataGenerator());
         ApiServer server = new ApiServer(service, config.host(), config.port());
+        ScheduledExecutorService submissionWorker = Executors.newSingleThreadScheduledExecutor(
+                task -> new Thread(task, "api-submission-retry"));
         CountDownLatch stopLatch = new CountDownLatch(1);
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             logger.info("Shutting down ApiApplication...");
             server.stop(2);
+            submissionWorker.shutdownNow();
             closeQuietly(queue, "RedisJobQueue");
             closeQuietly(storage, "S3StorageClient");
             if (dataSource instanceof AutoCloseable closeable) {
@@ -57,6 +64,8 @@ public final class ApiApplication {
         }, "api-shutdown"));
 
         server.start();
+        submissionWorker.scheduleWithFixedDelay(
+                service::retryPendingSubmissions, 0, SUBMISSION_RETRY_INTERVAL_SECONDS, TimeUnit.SECONDS);
         try {
             stopLatch.await();
         } catch (InterruptedException ex) {

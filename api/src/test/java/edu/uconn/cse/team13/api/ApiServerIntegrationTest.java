@@ -42,12 +42,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TimeZone;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ApiServerIntegrationTest {
@@ -56,6 +59,7 @@ class ApiServerIntegrationTest {
     private MysqlJobRepository repository;
     private RecordingQueue queue;
     private InMemoryStorage storage;
+    private ApiService service;
     private ApiServer server;
     private HttpClient http;
     private ObjectMapper mapper;
@@ -84,6 +88,15 @@ class ApiServerIntegrationTest {
                         finished_at TIMESTAMP(3),
                         updated_at TIMESTAMP(3),
                         last_error TEXT
+                    )
+                    """);
+            statement.execute(
+                    """
+                    CREATE TABLE job_submission_outbox (
+                        job_id VARCHAR(36) PRIMARY KEY REFERENCES job(job_id),
+                        submitted_at DATETIME(6) NOT NULL,
+                        schema_version INT NOT NULL,
+                        attempt INT NOT NULL
                     )
                     """);
             statement.execute(
@@ -131,7 +144,7 @@ class ApiServerIntegrationTest {
         queue = new RecordingQueue();
         storage = new InMemoryStorage();
         Clock fixedClock = Clock.fixed(Instant.parse("2026-11-30T12:00:00Z"), ZoneOffset.UTC);
-        ApiService service = new ApiService(queue, repository, storage, new CsvDataGenerator(), fixedClock);
+        service = new ApiService(queue, repository, storage, new CsvDataGenerator(), fixedClock);
         server = new ApiServer(service, "127.0.0.1", 0);
         server.start();
 
@@ -150,6 +163,7 @@ class ApiServerIntegrationTest {
 
     @Test
     void postJobsWithExistingFilePathQueuesJobAndPublishesMessage() throws Exception {
+        storage.objects.put("uploads/2026/payments.csv", new byte[0]);
         HttpResponse<String> response = postJson(
                 "/api/v1/jobs",
                 "{\"filePath\":\"uploads/2026/payments.csv\"}");
@@ -164,6 +178,7 @@ class ApiServerIntegrationTest {
         assertEquals(Optional.of(JobState.QUEUED), repository.findState(body.jobId()));
         assertEquals(1, queue.published.size());
         assertEquals(body.jobId(), queue.published.get(0).jobId());
+        assertTrue(repository.findPendingSubmissions(1).isEmpty());
     }
 
     @Test
@@ -175,11 +190,63 @@ class ApiServerIntegrationTest {
         assertEquals(201, response.statusCode());
         SubmitJobResponse body = mapper.readValue(response.body(), SubmitJobResponse.class);
         assertEquals("custom.csv", body.fileName());
-        assertEquals("custom.csv", body.filePath());
-        assertTrue(storage.objects.containsKey("custom.csv"));
-        String csv = new String(storage.objects.get("custom.csv"), StandardCharsets.UTF_8);
-        assertEquals(6, csv.lines().count()); // 1 header + 5 rows
+        HttpResponse<String> secondResponse = postJson(
+                "/api/v1/jobs",
+                "{\"recordCount\":2,\"fileName\":\"custom.csv\"}");
+        assertEquals(201, secondResponse.statusCode());
+        SubmitJobResponse second = mapper.readValue(secondResponse.body(), SubmitJobResponse.class);
+
+        assertEquals(body.fileName(), second.fileName());
+        assertNotEquals(body.filePath(), second.filePath());
+        assertEquals(6, new String(storage.objects.get(body.filePath()), StandardCharsets.UTF_8).lines().count());
+        assertEquals(3, new String(storage.objects.get(second.filePath()), StandardCharsets.UTF_8).lines().count());
+        assertEquals(List.of(body.filePath(), second.filePath()),
+                queue.published.stream().map(JobMessage::filePath).toList());
+    }
+
+    @Test
+    void postJobsRejectsMissingObjectsWithoutPersistingOrPublishing() throws Exception {
+        assertEquals(404, postJson("/api/v1/jobs", "{\"filePath\":\"missing.csv\"}").statusCode());
+        assertEquals(0, repository.listJobs(null, 0, 20).totalElements());
+        assertTrue(repository.findPendingSubmissions(1).isEmpty());
+        assertTrue(queue.published.isEmpty());
+    }
+
+    @Test
+    void postJobsSavesSubmissionForRetryWhenRedisRejectsPublish() throws Exception {
+        storage.objects.put("input.csv", new byte[0]);
+        queue.rejectPublish.set(true);
+
+        HttpResponse<String> response = postJson("/api/v1/jobs", "{\"filePath\":\"input.csv\"}");
+        assertEquals(202, response.statusCode());
+        SubmitJobResponse accepted = mapper.readValue(response.body(), SubmitJobResponse.class);
+        assertNull(accepted.messageId());
+        assertEquals("/api/v1/jobs/" + accepted.jobId(), response.headers().firstValue("Location").orElseThrow());
+        assertEquals(Optional.of(JobState.QUEUED), repository.findState(accepted.jobId()));
+        assertEquals(1, repository.findPendingSubmissions(10).size());
+        assertTrue(queue.published.isEmpty());
+
+        queue.rejectPublish.set(false);
+        service.retryPendingSubmissions();
+        service.retryPendingSubmissions();
+
         assertEquals(1, queue.published.size());
+        assertEquals(accepted.jobId(), queue.published.get(0).jobId());
+        assertEquals(accepted.submittedAt(), queue.published.get(0).submittedAt());
+        assertTrue(repository.findPendingSubmissions(10).isEmpty());
+    }
+
+    @Test
+    void postJobsRollsBackJobWhenOutboxWriteFails() throws Exception {
+        storage.objects.put("input.csv", new byte[0]);
+        try (Connection connection = dataSource.getConnection();
+             Statement statement = connection.createStatement()) {
+            statement.execute("DROP TABLE job_submission_outbox");
+        }
+
+        assertEquals(500, postJson("/api/v1/jobs", "{\"filePath\":\"input.csv\"}").statusCode());
+        assertEquals(0, repository.listJobs(null, 0, 20).totalElements());
+        assertTrue(queue.published.isEmpty());
     }
 
     @Test
@@ -228,6 +295,29 @@ class ApiServerIntegrationTest {
     }
 
     @Test
+    void statusInterpretsDatabaseTimestampsAsUtc() throws Exception {
+        TimeZone original = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
+            UUID jobId = UUID.randomUUID();
+            insertJob(jobId, "input.csv", JobState.RUNNING, 1, "k1", null);
+            try (Connection connection = dataSource.getConnection();
+                 PreparedStatement statement = connection.prepareStatement(
+                         "UPDATE job SET started_at = '2026-11-30 16:00:00.123' WHERE job_id = ?")) {
+                statement.setString(1, jobId.toString());
+                statement.executeUpdate();
+            }
+
+            HttpResponse<String> response = get("/api/v1/jobs/" + jobId);
+            assertEquals(200, response.statusCode());
+            JobStatusResponse status = mapper.readValue(response.body(), JobStatusResponse.class);
+            assertEquals(Instant.parse("2026-11-30T16:00:00.123Z"), status.startedAt());
+        } finally {
+            TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
     void listJobsFiltersByStateAndPaginates() throws Exception {
         insertJob(UUID.randomUUID(), "a.csv", JobState.RUNNING, 1, "k1", null);
         insertJob(UUID.randomUUID(), "b.csv", JobState.RUNNING, 1, "k2", null);
@@ -245,6 +335,10 @@ class ApiServerIntegrationTest {
         assertEquals(200, page1.statusCode());
         JobListResponse list1 = mapper.readValue(page1.body(), JobListResponse.class);
         assertEquals(1, list1.jobs().size());
+
+        HttpResponse<String> distantPage = get("/api/v1/jobs?state=RUNNING&page=1073741824&size=4");
+        assertEquals(200, distantPage.statusCode());
+        assertTrue(mapper.readValue(distantPage.body(), JobListResponse.class).jobs().isEmpty());
 
         assertEquals(400, get("/api/v1/jobs?state=BOGUS").statusCode());
     }
@@ -377,11 +471,20 @@ class ApiServerIntegrationTest {
     private static final class RecordingQueue implements JobQueue {
         final List<JobMessage> published = new ArrayList<>();
         final AtomicBoolean healthy = new AtomicBoolean(true);
+        final AtomicBoolean rejectPublish = new AtomicBoolean(false);
 
         @Override
         public String publish(JobMessage message) {
             published.add(message);
             return "1-" + (published.size() - 1);
+        }
+
+        @Override
+        public String publishSubmission(JobMessage message) {
+            if (rejectPublish.get()) {
+                throw new IllegalStateException("Redis rejected publish");
+            }
+            return publish(message);
         }
 
         @Override

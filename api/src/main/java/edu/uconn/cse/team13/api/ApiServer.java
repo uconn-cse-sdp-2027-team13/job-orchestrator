@@ -14,6 +14,7 @@ import edu.uconn.cse.team13.common.model.JobState;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -179,8 +180,13 @@ public final class ApiServer implements AutoCloseable {
             throw new IllegalArgumentException("Invalid JSON request body: " + ex.getOriginalMessage(), ex);
         }
 
-        SubmitJobResponse response = service.submitJob(request);
-        sendJson(exchange, 201, response);
+        try {
+            SubmitJobResponse response = service.submitJob(request);
+            exchange.getResponseHeaders().set("Location", "/api/v1/jobs/" + response.jobId());
+            sendJson(exchange, response.messageId() == null ? 202 : 201, response);
+        } catch (FileNotFoundException ex) {
+            sendError(exchange, 404, ex.getMessage());
+        }
     }
 
     private void handleListJobs(HttpExchange exchange) throws IOException {

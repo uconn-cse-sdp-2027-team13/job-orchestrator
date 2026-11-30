@@ -6,6 +6,7 @@ import edu.uconn.cse.team13.common.api.JobListResponse;
 import edu.uconn.cse.team13.common.api.JobStatusResponse;
 import edu.uconn.cse.team13.common.api.JobSummaryDto;
 import edu.uconn.cse.team13.common.api.PodEventDto;
+import edu.uconn.cse.team13.common.model.JobMessage;
 import edu.uconn.cse.team13.common.model.JobState;
 
 import javax.sql.DataSource;
@@ -13,8 +14,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -55,18 +57,7 @@ public final class MysqlJobRepository implements JobRepository {
                     return;
                 }
 
-                try (PreparedStatement insert = connection.prepareStatement(
-                        """
-                        INSERT INTO job (job_id, file_name, file_path, state, attempt_count, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-                        """)) {
-                    insert.setString(1, id);
-                    insert.setString(2, fileName);
-                    insert.setString(3, filePath);
-                    insert.setString(4, JobState.QUEUED.name());
-                    insert.setInt(5, 0);
-                    insert.executeUpdate();
-                }
+                insertJob(connection, id, fileName, filePath);
                 connection.commit();
             } catch (RuntimeException | SQLException ex) {
                 connection.rollback();
@@ -78,6 +69,77 @@ public final class MysqlJobRepository implements JobRepository {
             }
         } catch (SQLException ex) {
             throw new IllegalStateException("Failed to create job row for jobId=" + id, ex);
+        }
+    }
+
+    @Override
+    public void createJobWithSubmission(JobMessage message) {
+        Objects.requireNonNull(message, "message must not be null");
+        String id = message.jobId().toString();
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                insertJob(connection, id, message.fileName(), message.filePath());
+                try (PreparedStatement insert = connection.prepareStatement(
+                        """
+                        INSERT INTO job_submission_outbox (job_id, submitted_at, schema_version, attempt)
+                        VALUES (?, ?, ?, ?)
+                        """)) {
+                    insert.setString(1, id);
+                    insert.setObject(2, LocalDateTime.ofInstant(message.submittedAt(), ZoneOffset.UTC));
+                    insert.setInt(3, message.schemaVersion());
+                    insert.setInt(4, message.attempt());
+                    insert.executeUpdate();
+                }
+                connection.commit();
+            } catch (SQLException ex) {
+                connection.rollback();
+                throw ex;
+            }
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to save job submission for jobId=" + id, ex);
+        }
+    }
+
+    @Override
+    public List<JobMessage> findPendingSubmissions(int limit) {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     """
+                     SELECT o.job_id, o.submitted_at, o.schema_version, o.attempt, j.file_name, j.file_path
+                     FROM job_submission_outbox o
+                     JOIN job j ON j.job_id = o.job_id
+                     ORDER BY o.submitted_at, o.job_id
+                     LIMIT ?
+                     """)) {
+            statement.setInt(1, limit);
+            try (ResultSet rs = statement.executeQuery()) {
+                List<JobMessage> submissions = new ArrayList<>();
+                while (rs.next()) {
+                    submissions.add(new JobMessage(
+                            rs.getInt("schema_version"),
+                            UUID.fromString(rs.getString("job_id")),
+                            rs.getString("file_name"),
+                            rs.getString("file_path"),
+                            nullableInstant(rs, "submitted_at"),
+                            rs.getInt("attempt")));
+                }
+                return submissions;
+            }
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to find pending job submissions", ex);
+        }
+    }
+
+    @Override
+    public void removePendingSubmission(UUID jobId) {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     "DELETE FROM job_submission_outbox WHERE job_id = ?")) {
+            statement.setString(1, jobId.toString());
+            statement.executeUpdate();
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to remove submission for jobId=" + jobId, ex);
         }
     }
 
@@ -316,7 +378,7 @@ public final class MysqlJobRepository implements JobRepository {
                     queryStmt.setString(paramIndex++, stateFilter.name());
                 }
                 queryStmt.setInt(paramIndex++, size);
-                queryStmt.setInt(paramIndex, page * size);
+                queryStmt.setLong(paramIndex, (long) page * size);
                 try (ResultSet rs = queryStmt.executeQuery()) {
                     while (rs.next()) {
                         jobs.add(new JobSummaryDto(
@@ -385,8 +447,24 @@ public final class MysqlJobRepository implements JobRepository {
     }
 
     private static Instant nullableInstant(ResultSet rs, String column) throws SQLException {
-        Timestamp timestamp = rs.getTimestamp(column);
-        return timestamp == null ? null : timestamp.toInstant();
+        LocalDateTime timestamp = rs.getObject(column, LocalDateTime.class);
+        return timestamp == null ? null : timestamp.toInstant(ZoneOffset.UTC);
+    }
+
+    private static void insertJob(Connection connection, String id, String fileName, String filePath)
+            throws SQLException {
+        try (PreparedStatement insert = connection.prepareStatement(
+                """
+                INSERT INTO job (job_id, file_name, file_path, state, attempt_count, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                """)) {
+            insert.setString(1, id);
+            insert.setString(2, fileName);
+            insert.setString(3, filePath);
+            insert.setString(4, JobState.QUEUED.name());
+            insert.setInt(5, 0);
+            insert.executeUpdate();
+        }
     }
 
     private static boolean jobExists(Connection connection, String jobId) throws SQLException {

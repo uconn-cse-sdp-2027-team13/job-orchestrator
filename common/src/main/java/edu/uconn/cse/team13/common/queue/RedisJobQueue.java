@@ -6,6 +6,7 @@ import edu.uconn.cse.team13.common.queue.QueuedJob;
 import io.lettuce.core.Consumer;
 import io.lettuce.core.RedisBusyException;
 import io.lettuce.core.RedisClient;
+import io.lettuce.core.ScriptOutputType;
 import io.lettuce.core.StreamMessage;
 import io.lettuce.core.XAutoClaimArgs;
 import io.lettuce.core.XGroupCreateArgs;
@@ -29,6 +30,20 @@ import java.util.Optional;
 public final class RedisJobQueue implements JobQueue, AutoCloseable {
 
     private static final Logger logger = LoggerFactory.getLogger(RedisJobQueue.class);
+
+    // Keep the receipt so replay after a lost Redis reply or failed SQL cleanup uses the same entry.
+    private static final String PUBLISH_SUBMISSION = """
+            local receipt = redis.call('HGET', KEYS[2], ARGV[1])
+            if receipt then
+                return receipt
+            end
+            if not redis.acl_check_cmd('HSET', KEYS[2], ARGV[1], '0-0') then
+                return redis.error_reply('NOPERM cannot save job submission receipt')
+            end
+            local messageId = redis.call('XADD', KEYS[1], '*', unpack(ARGV, 2))
+            redis.call('HSET', KEYS[2], ARGV[1], messageId)
+            return messageId
+            """;
 
     private final RedisJobQueueConfig config;
     private final RedisClient client;
@@ -56,6 +71,20 @@ public final class RedisJobQueue implements JobQueue, AutoCloseable {
     public String publish(JobMessage message) {
         Objects.requireNonNull(message, "message must not be null");
         return redis.xadd(config.streamKey(), JobMessageCodec.encode(message));
+    }
+
+    @Override
+    public String publishSubmission(JobMessage message) {
+        Objects.requireNonNull(message, "message must not be null");
+        List<String> args = new ArrayList<>();
+        args.add(message.jobId().toString());
+        JobMessageCodec.encode(message).forEach((field, value) -> {
+            args.add(field);
+            args.add(value);
+        });
+        String streamKey = config.streamKey();
+        return redis.eval(PUBLISH_SUBMISSION, ScriptOutputType.VALUE,
+                new String[]{streamKey, streamKey + ":submission-receipts"}, args.toArray(String[]::new));
     }
 
     @Override
