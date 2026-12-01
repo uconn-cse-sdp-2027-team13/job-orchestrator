@@ -56,7 +56,16 @@ class JdbcStatusRepositoryTest {
                         started_at DATETIME(3),
                         finished_at DATETIME(3),
                         updated_at DATETIME(3),
+                        retry_at DATETIME(3),
                         last_error TEXT
+                    )""");
+            s.execute("""
+                    CREATE TABLE job_submission_outbox (
+                        job_id VARCHAR(36) PRIMARY KEY,
+                        submitted_at DATETIME(6) NOT NULL,
+                        schema_version INT NOT NULL,
+                        attempt INT NOT NULL,
+                        CONSTRAINT fk_submission_job FOREIGN KEY (job_id) REFERENCES job(job_id)
                     )""");
             s.execute("""
                     CREATE TABLE job_attempt (
@@ -233,6 +242,34 @@ class JdbcStatusRepositoryTest {
         insertJob(UUID.randomUUID(), JobState.RETRY_WAIT, 1, 3);
 
         assertEquals(2, repository.findActiveAttempts().size());
+    }
+
+    @Test
+    void completeAttemptPersistsRetryAtAndJanitorRequeuesDueRetry() throws SQLException {
+        insertJob(jobId, JobState.RUNNING, 1, 3);
+        Instant retryAt = T1.plusSeconds(60);
+
+        assertTrue(repository.completeAttempt(new AttemptOutcome(
+                jobId, 1, JobState.RETRY_WAIT, "pod-a", "node-1", T0, T1, 10, "Transient", "Transient: retry", retryAt)));
+        assertNotNull(readString("retry_at"));
+        assertTrue(repository.findDueRetries(T1.plusSeconds(30), 10).isEmpty());
+
+        var due = repository.findDueRetries(retryAt, 10);
+        assertEquals(1, due.size());
+        assertEquals(jobId, due.get(0).jobId());
+        assertEquals(1, due.get(0).attemptCount());
+
+        assertTrue(repository.requeueRetry(jobId, 1, 2, retryAt));
+        assertFalse(repository.requeueRetry(jobId, 1, 2, retryAt));
+
+        JobRecord updated = repository.findJob(jobId).orElseThrow();
+        assertEquals(JobState.QUEUED, updated.state());
+        assertEquals(2, updated.attemptCount());
+        assertNull(readString("retry_at"));
+        assertEquals(1, count("job_submission_outbox"));
+
+        repository.removeOutboxSubmission(jobId, 2);
+        assertEquals(0, count("job_submission_outbox"));
     }
 
     private PodEventRecord event(PodEventType type, PodPhase phase) {

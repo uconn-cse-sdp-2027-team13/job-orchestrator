@@ -1,0 +1,278 @@
+package edu.uconn.cse.team13.statustracker;
+
+import edu.uconn.cse.team13.common.model.JobMessage;
+import edu.uconn.cse.team13.common.model.JobState;
+import edu.uconn.cse.team13.common.queue.JobQueue;
+import edu.uconn.cse.team13.statustracker.StatusRepository.AttemptOutcome;
+import edu.uconn.cse.team13.statustracker.StatusRepository.PendingOutboxSubmission;
+import edu.uconn.cse.team13.statustracker.StatusRepository.RetryableJob;
+import edu.uconn.cse.team13.statustracker.StatusRepository.StaleActiveJob;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+/**
+ * Background janitor (design doc sections 7.1, 8.2, 8.4) that:
+ * <ul>
+ *   <li>Requeues {@code RETRY_WAIT} jobs whose {@code retry_at} backoff has elapsed, or transitions
+ *       them to {@code DEAD_LETTERED} if {@code max_attempts} is exhausted.</li>
+ *   <li>Recovers orphaned {@code DISPATCHED}/{@code RUNNING} jobs with no active Kubernetes pod
+ *       after a configurable grace period through the same retry/DLQ policy.</li>
+ *   <li>Recovers pending {@code job_submission_outbox} entries whose Redis publish failed after
+ *       MySQL persistence.</li>
+ * </ul>
+ */
+public final class RetryJanitor implements AutoCloseable {
+
+    private static final Logger logger = LoggerFactory.getLogger(RetryJanitor.class);
+    static final int DEFAULT_BATCH_SIZE = 100;
+
+    private final StatusRepository repository;
+    private final JobQueue jobQueue;
+    private final PodSource podSource;
+    private final RetryPolicy retryPolicy;
+    private final Clock clock;
+    private final Duration orphanGracePeriod;
+    private final Duration outboxGracePeriod;
+    private final int batchSize;
+
+    private ScheduledExecutorService scheduler;
+
+    public RetryJanitor(
+            StatusRepository repository,
+            JobQueue jobQueue,
+            PodSource podSource,
+            RetryPolicy retryPolicy,
+            Clock clock,
+            Duration orphanGracePeriod,
+            Duration outboxGracePeriod) {
+        this(repository, jobQueue, podSource, retryPolicy, clock,
+                orphanGracePeriod, outboxGracePeriod, DEFAULT_BATCH_SIZE);
+    }
+
+    RetryJanitor(
+            StatusRepository repository,
+            JobQueue jobQueue,
+            PodSource podSource,
+            RetryPolicy retryPolicy,
+            Clock clock,
+            Duration orphanGracePeriod,
+            Duration outboxGracePeriod,
+            int batchSize) {
+        this.repository = Objects.requireNonNull(repository, "repository must not be null");
+        this.jobQueue = Objects.requireNonNull(jobQueue, "jobQueue must not be null");
+        this.podSource = Objects.requireNonNull(podSource, "podSource must not be null");
+        this.retryPolicy = Objects.requireNonNull(retryPolicy, "retryPolicy must not be null");
+        this.clock = Objects.requireNonNull(clock, "clock must not be null");
+        this.orphanGracePeriod = requireNonNegative(orphanGracePeriod, "orphanGracePeriod");
+        this.outboxGracePeriod = requireNonNegative(outboxGracePeriod, "outboxGracePeriod");
+        if (batchSize < 1) {
+            throw new IllegalArgumentException("batchSize must be at least 1");
+        }
+        this.batchSize = batchSize;
+    }
+
+    /** Starts periodic janitor cycles on a background thread. */
+    public synchronized void start(Duration interval) {
+        Objects.requireNonNull(interval, "interval must not be null");
+        if (interval.isZero() || interval.isNegative()) {
+            throw new IllegalArgumentException("interval must be positive");
+        }
+        if (scheduler != null) {
+            throw new IllegalStateException("already started");
+        }
+        scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "retry-janitor");
+            t.setDaemon(true);
+            return t;
+        });
+        scheduler.scheduleWithFixedDelay(this::runSafely, 0L, interval.toMillis(), TimeUnit.MILLISECONDS);
+        logger.info("Retry janitor started with interval {}", interval);
+    }
+
+    @Override
+    public synchronized void close() {
+        if (scheduler != null) {
+            scheduler.shutdownNow();
+            try {
+                scheduler.awaitTermination(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+            scheduler = null;
+            logger.info("Retry janitor stopped");
+        }
+    }
+
+    private void runSafely() {
+        try {
+            runOnce();
+        } catch (RuntimeException ex) {
+            logger.error("Retry janitor cycle failed", ex);
+        }
+    }
+
+    /** Executes one full janitor pass across due retries, orphaned jobs, and pending outbox items. */
+    public CycleResult runOnce() {
+        Instant now = clock.instant().truncatedTo(ChronoUnit.MILLIS);
+        int[] retryCounts = requeueDueRetries(now);
+        int orphansRecovered = recoverOrphanedJobs(now);
+        int outboxRecovered = recoverOutboxSubmissions(now);
+        return new CycleResult(retryCounts[0], retryCounts[1], orphansRecovered, outboxRecovered);
+    }
+
+    private int[] requeueDueRetries(Instant now) {
+        List<RetryableJob> due = repository.findDueRetries(now, batchSize);
+        int requeued = 0;
+        int deadLettered = 0;
+
+        for (RetryableJob job : due) {
+            RetryPolicy.Decision decision =
+                    retryPolicy.decide(job.attemptCount(), job.maxAttempts(), true);
+            if (decision == RetryPolicy.Decision.DEAD_LETTER) {
+                if (repository.markDeadLetteredFromRetryWait(
+                        job.jobId(), job.attemptCount(), now, job.lastError())) {
+                    deadLettered++;
+                    logger.warn("job {} exhausted max attempts ({}); marked DEAD_LETTERED",
+                            job.jobId(), job.attemptCount());
+                }
+                continue;
+            }
+
+            int nextAttempt = job.attemptCount() + 1;
+            if (!repository.requeueRetry(job.jobId(), job.attemptCount(), nextAttempt, now)) {
+                continue;
+            }
+
+            requeued++;
+            JobMessage message = new JobMessage(
+                    JobMessage.CURRENT_SCHEMA_VERSION,
+                    job.jobId(),
+                    job.fileName(),
+                    job.filePath(),
+                    now,
+                    nextAttempt);
+            try {
+                String messageId = jobQueue.publish(message);
+                repository.removeOutboxSubmission(job.jobId(), nextAttempt);
+                logger.info("Requeued job {} for attempt {} (messageId={})",
+                        job.jobId(), nextAttempt, messageId);
+            } catch (RuntimeException ex) {
+                logger.warn("Requeued job {} in MySQL for attempt {}, but Redis publish failed (will retry via outbox): {}",
+                        job.jobId(), nextAttempt, ex.getMessage());
+            }
+        }
+        return new int[]{requeued, deadLettered};
+    }
+
+    private int recoverOrphanedJobs(Instant now) {
+        List<StaleActiveJob> stale = repository.findStaleActiveJobs(now.minus(orphanGracePeriod), batchSize);
+        if (stale.isEmpty()) {
+            return 0;
+        }
+
+        Set<String> presentPods = new HashSet<>();
+        for (PodSnapshot pod : podSource.listPods().pods()) {
+            if (pod.hasJobIdentity()) {
+                presentPods.add(key(pod.jobId(), pod.attempt()));
+            }
+        }
+
+        int recovered = 0;
+        for (StaleActiveJob job : stale) {
+            if (presentPods.contains(key(job.jobId(), job.attemptCount()))) {
+                continue;
+            }
+            RetryPolicy.Decision decision =
+                    retryPolicy.decide(job.attemptCount(), job.maxAttempts(), true);
+            JobState next = decision == RetryPolicy.Decision.RETRY
+                    ? JobState.RETRY_WAIT
+                    : JobState.DEAD_LETTERED;
+            Instant retryAt = next == JobState.RETRY_WAIT
+                    ? now.plus(retryPolicy.backoff(job.attemptCount()))
+                    : null;
+
+            AttemptOutcome outcome = new AttemptOutcome(
+                    job.jobId(),
+                    job.attemptCount(),
+                    next,
+                    job.k8sJobName(),
+                    null,
+                    job.startedAt(),
+                    now,
+                    null,
+                    "OrphanedAttempt",
+                    "No active Kubernetes pod found after grace period",
+                    retryAt);
+            if (repository.completeAttempt(outcome)) {
+                recovered++;
+                logger.warn("Recovered orphaned job {} attempt {} ({} -> {})",
+                        job.jobId(), job.attemptCount(), job.state(), next);
+            }
+        }
+        return recovered;
+    }
+
+    private int recoverOutboxSubmissions(Instant now) {
+        List<PendingOutboxSubmission> pending =
+                repository.findPendingOutboxSubmissions(now.minus(outboxGracePeriod), batchSize);
+        int recovered = 0;
+        for (PendingOutboxSubmission entry : pending) {
+            if (entry.jobState() != JobState.QUEUED) {
+                repository.removeOutboxSubmission(entry.jobId(), entry.attempt());
+                continue;
+            }
+            JobMessage message = new JobMessage(
+                    entry.schemaVersion(),
+                    entry.jobId(),
+                    entry.fileName(),
+                    entry.filePath(),
+                    entry.submittedAt(),
+                    entry.attempt());
+            try {
+                String messageId = entry.attempt() == 1
+                        ? jobQueue.publishSubmission(message)
+                        : jobQueue.publish(message);
+                repository.removeOutboxSubmission(entry.jobId(), entry.attempt());
+                recovered++;
+                logger.info("Recovered outbox submission for job {} attempt {} (messageId={})",
+                        entry.jobId(), entry.attempt(), messageId);
+            } catch (RuntimeException ex) {
+                logger.warn("Outbox recovery failed for job {} attempt {}: {}",
+                        entry.jobId(), entry.attempt(), ex.getMessage());
+            }
+        }
+        return recovered;
+    }
+
+    private static String key(UUID jobId, int attempt) {
+        return jobId + "#" + attempt;
+    }
+
+    private static Duration requireNonNegative(Duration value, String name) {
+        Objects.requireNonNull(value, name + " must not be null");
+        if (value.isNegative()) {
+            throw new IllegalArgumentException(name + " must not be negative");
+        }
+        return value;
+    }
+
+    public record CycleResult(
+            int requeued,
+            int deadLettered,
+            int orphansRecovered,
+            int outboxRecovered) {
+    }
+}
