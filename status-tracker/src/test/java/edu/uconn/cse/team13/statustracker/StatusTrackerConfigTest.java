@@ -125,5 +125,24 @@ class StatusTrackerConfigTest {
         assertEquals(Duration.ofSeconds(300), config.orphanGracePeriod());
         assertEquals(Duration.ofSeconds(20), config.outboxGracePeriod());
     }
+
+    @Test
+    void fromEnvInvalidJanitorDurationsThrow() {
+        assertThrows(IllegalArgumentException.class, () -> StatusTrackerConfig.fromEnv(Map.of(
+                "JDBC_URL", "jdbc:mysql://localhost:3306/app",
+                "DB_USER", "app",
+                "DB_PASSWORD", "secret",
+                "JANITOR_INTERVAL_SECONDS", "0")));
+        assertThrows(IllegalArgumentException.class, () -> StatusTrackerConfig.fromEnv(Map.of(
+                "JDBC_URL", "jdbc:mysql://localhost:3306/app",
+                "DB_USER", "app",
+                "DB_PASSWORD", "secret",
+                "ORPHAN_GRACE_SECONDS", "-1")));
+        assertThrows(IllegalArgumentException.class, () -> StatusTrackerConfig.fromEnv(Map.of(
+                "JDBC_URL", "jdbc:mysql://localhost:3306/app",
+                "DB_USER", "app",
+                "DB_PASSWORD", "secret",
+                "OUTBOX_GRACE_SECONDS", "-5")));
+    }
 }
 

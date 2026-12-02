@@ -3,6 +3,7 @@ package edu.uconn.cse.team13.statustracker;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -28,6 +29,21 @@ public record StatusTrackerConfig(
         Duration janitorInterval,
         Duration orphanGracePeriod,
         Duration outboxGracePeriod) {
+
+    public StatusTrackerConfig {
+        Objects.requireNonNull(janitorInterval, "janitorInterval must not be null");
+        Objects.requireNonNull(orphanGracePeriod, "orphanGracePeriod must not be null");
+        Objects.requireNonNull(outboxGracePeriod, "outboxGracePeriod must not be null");
+        if (janitorInterval.isZero() || janitorInterval.isNegative()) {
+            throw new IllegalArgumentException("JANITOR_INTERVAL_SECONDS must be positive");
+        }
+        if (orphanGracePeriod.isNegative()) {
+            throw new IllegalArgumentException("ORPHAN_GRACE_SECONDS must not be negative");
+        }
+        if (outboxGracePeriod.isNegative()) {
+            throw new IllegalArgumentException("OUTBOX_GRACE_SECONDS must not be negative");
+        }
+    }
 
     /** Matches the container name {@code KubernetesJobBuilder} gives the workload in every Job pod. */
     public static final String DEFAULT_WORKLOAD_CONTAINER = "workload";

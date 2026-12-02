@@ -272,6 +272,37 @@ class JdbcStatusRepositoryTest {
         assertEquals(0, count("job_submission_outbox"));
     }
 
+    @Test
+    void completeOrphanedAttemptRequiresExactStateAndUpdatedAt() throws SQLException {
+        insertJob(jobId, JobState.DISPATCHED, 1, 3);
+        // updated_at is NULL on initial insert
+        AttemptOutcome wrongState = new AttemptOutcome(
+                jobId, 1, JobState.RETRY_WAIT, "k8s-1", null, T0, T1, null, "OrphanedAttempt", "missing", T1);
+        assertFalse(repository.completeOrphanedAttempt(wrongState, JobState.RUNNING, null));
+        assertFalse(repository.completeOrphanedAttempt(wrongState, JobState.DISPATCHED, T0));
+
+        // Matches state=DISPATCHED and updated_at=NULL
+        assertTrue(repository.completeOrphanedAttempt(wrongState, JobState.DISPATCHED, null));
+        assertEquals("RETRY_WAIT", readString("state"));
+        assertEquals(1, count("job_attempt"));
+
+        // Non-null updated_at mismatch vs match
+        UUID secondId = UUID.randomUUID();
+        insertJob(secondId, JobState.RUNNING, 1, 3);
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement("UPDATE job SET updated_at = ? WHERE job_id = ?")) {
+            ps.setTimestamp(1, java.sql.Timestamp.from(T0), java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")));
+            ps.setString(2, secondId.toString());
+            ps.executeUpdate();
+        }
+        AttemptOutcome secondOutcome = new AttemptOutcome(
+                secondId, 1, JobState.DEAD_LETTERED, "k8s-2", null, T0, T1, null, "OrphanedAttempt", "missing", null);
+        assertFalse(repository.completeOrphanedAttempt(secondOutcome, JobState.RUNNING, null));
+        assertFalse(repository.completeOrphanedAttempt(secondOutcome, JobState.RUNNING, T1));
+        assertTrue(repository.completeOrphanedAttempt(secondOutcome, JobState.RUNNING, T0));
+        assertEquals(2, count("job_attempt"));
+    }
+
     private PodEventRecord event(PodEventType type, PodPhase phase) {
         return new PodEventRecord(jobId, "pod-a", type, phase, null, T0);
     }

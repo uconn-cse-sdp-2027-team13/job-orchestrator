@@ -6,6 +6,7 @@ import edu.uconn.cse.team13.common.model.JobMessage;
 import edu.uconn.cse.team13.common.model.JobState;
 import edu.uconn.cse.team13.common.queue.JobQueue;
 import edu.uconn.cse.team13.common.queue.QueuedJob;
+import edu.uconn.cse.team13.common.repository.MysqlJobRepository;
 import edu.uconn.cse.team13.statustracker.PodSource.PodListing;
 import edu.uconn.cse.team13.statustracker.PodSource.PodWatch;
 import edu.uconn.cse.team13.statustracker.PodSource.PodWatchListener;
@@ -283,6 +284,68 @@ class RetryJanitorTest {
         assertEquals(1, jobQueue.submissions.size());
         assertEquals(outboxJobId, jobQueue.submissions.get(0).jobId());
         assertEquals(0, countTable("job_submission_outbox"));
+    }
+
+    @Test
+    void fullMultiAttemptLifecycleWithMysqlJobRepositoryAndApiOutboxIsolation() throws Exception {
+        MysqlJobRepository commonRepo = new MysqlJobRepository(dataSource);
+        PodEventProcessor processor = new PodEventProcessor(
+                repository, retryPolicy, new ExitCodePolicy(ExitCodePolicy.DEFAULT_NON_RETRIABLE), clock);
+
+        UUID jobId = UUID.randomUUID();
+        JobMessage attempt1 = new JobMessage(1, jobId, "payments.csv", "jobs/payments.csv", T0, 1);
+        commonRepo.createJobWithSubmission(attempt1);
+
+        // API worker claims attempt 1 and removes it
+        assertEquals(1, commonRepo.findPendingSubmissions(10).size());
+        commonRepo.removePendingSubmission(jobId, 1);
+
+        // Consumer dispatches attempt 1 -> Pod fails with exitCode 10 -> RETRY_WAIT
+        commonRepo.markDispatched(jobId, 1, "job-" + jobId + "-a1");
+        assertEquals(Optional.of(JobState.RETRY_WAIT),
+                processor.handle(Pods.failed(jobId, 1, 10, "TransientError"), PodEventType.OBSERVED));
+
+        // Janitor requeues attempt 2 when Redis fails; API worker must NOT claim or delete attempt 2
+        clock.advance(Duration.ofSeconds(60));
+        jobQueue.failNextPublish = true;
+        assertEquals(1, janitor.runOnce().requeued());
+        assertTrue(commonRepo.findPendingSubmissions(10).isEmpty());
+        commonRepo.removePendingSubmission(jobId, 1);
+        assertEquals(1, countTable("job_submission_outbox"));
+
+        // Janitor outbox recovery publishes attempt 2 once Redis recovers
+        clock.advance(Duration.ofSeconds(15));
+        jobQueue.failNextPublish = false;
+        assertEquals(1, janitor.runOnce().outboxRecovered());
+        assertEquals(0, countTable("job_submission_outbox"));
+        assertEquals(2, jobQueue.submissions.get(0).attempt());
+
+        // Consumer dispatches attempt 2 -> Pod succeeds -> SUCCEEDED (retry_at cleared)
+        commonRepo.markDispatched(jobId, 2, "job-" + jobId + "-a2");
+        assertEquals(Optional.of(JobState.RUNNING),
+                processor.handle(Pods.running(jobId, 2), PodEventType.OBSERVED));
+        assertEquals(Optional.of(JobState.SUCCEEDED),
+                processor.handle(Pods.succeeded(jobId, 2), PodEventType.OBSERVED));
+        assertEquals(JobState.SUCCEEDED, commonRepo.findState(jobId).orElseThrow());
+        assertEquals(2, countAttempts(jobId));
+    }
+
+    @Test
+    void startAndCloseRunsBackgroundCycleCleanly() throws Exception {
+        UUID jobId = UUID.randomUUID();
+        insertJob(jobId, "bg.csv", "jobs/bg.csv", JobState.RETRY_WAIT, 1, 3, T0, T0);
+        setRetryAt(jobId, T0);
+
+        janitor.start(Duration.ofMillis(20));
+        long deadline = System.currentTimeMillis() + 2000;
+        while (jobQueue.submissions.isEmpty() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10);
+        }
+        janitor.close();
+
+        assertEquals(1, jobQueue.submissions.size());
+        assertEquals(2, jobQueue.submissions.get(0).attempt());
+        assertEquals(JobState.QUEUED, repository.findJob(jobId).orElseThrow().state());
     }
 
     private void insertJob(

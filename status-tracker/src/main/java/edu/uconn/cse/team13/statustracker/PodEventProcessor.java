@@ -9,6 +9,7 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -131,7 +132,7 @@ public final class PodEventProcessor {
                 : JobState.DEAD_LETTERED;
         String lastError = detail == null || detail.isBlank() ? reason : reason + ": " + detail;
         Instant retryAt = next == JobState.RETRY_WAIT
-                ? clock.instant().plus(retryPolicy.backoff(job.attemptCount()))
+                ? clock.instant().plus(retryPolicy.backoff(job.attemptCount())).truncatedTo(ChronoUnit.MILLIS)
                 : null;
 
         AttemptOutcome outcome = new AttemptOutcome(

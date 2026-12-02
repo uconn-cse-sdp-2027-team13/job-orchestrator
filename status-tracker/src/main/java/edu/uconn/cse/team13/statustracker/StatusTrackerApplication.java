@@ -55,6 +55,12 @@ public final class StatusTrackerApplication {
             service.close();
             jobQueue.close();
             client.close();
+            if (dataSource instanceof AutoCloseable closeable) {
+                try {
+                    closeable.close();
+                } catch (Exception ignored) {
+                }
+            }
         }, "status-tracker-shutdown"));
 
         janitor.start(config.janitorInterval());
