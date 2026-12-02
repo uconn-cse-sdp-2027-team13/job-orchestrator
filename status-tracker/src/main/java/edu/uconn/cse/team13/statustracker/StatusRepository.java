@@ -70,6 +70,15 @@ public interface StatusRepository {
         return List.of();
     }
 
+    /**
+     * Completes an orphaned active attempt only if the row still has the exact {@code expectedState}
+     * and {@code expectedUpdatedAt} observed when it was selected.
+     */
+    default boolean completeOrphanedAttempt(
+            AttemptOutcome outcome, JobState expectedState, Instant expectedUpdatedAt) {
+        return false;
+    }
+
     /** Pending outbox entries older than {@code submittedBefore} for Section 7.1 outbox recovery. */
     default List<PendingOutboxSubmission> findPendingOutboxSubmissions(Instant submittedBefore, int limit) {
         return List.of();
@@ -103,7 +112,8 @@ public interface StatusRepository {
             Integer maxAttempts,
             JobState state,
             String k8sJobName,
-            Instant startedAt) {
+            Instant startedAt,
+            Instant observedUpdatedAt) {
     }
 
     record PendingOutboxSubmission(

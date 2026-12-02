@@ -15,7 +15,7 @@ public interface JobQueue {
     /** Publishes a job and returns its broker-assigned message ID. */
     String publish(JobMessage message);
 
-    /** Publishes the initial submission once per job ID and returns the same ID on retry. */
+    /** Publishes a submission once per {@code (jobId, attempt)} and returns the same ID on retry. */
     default String publishSubmission(JobMessage message) {
         throw new UnsupportedOperationException();
     }

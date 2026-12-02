@@ -127,9 +127,27 @@ public final class RetryJanitor implements AutoCloseable {
     /** Executes one full janitor pass across due retries, orphaned jobs, and pending outbox items. */
     public CycleResult runOnce() {
         Instant now = clock.instant().truncatedTo(ChronoUnit.MILLIS);
-        int[] retryCounts = requeueDueRetries(now);
-        int orphansRecovered = recoverOrphanedJobs(now);
-        int outboxRecovered = recoverOutboxSubmissions(now);
+        int[] retryCounts = new int[]{0, 0};
+        try {
+            retryCounts = requeueDueRetries(now);
+        } catch (RuntimeException ex) {
+            logger.error("Retry requeue pass failed", ex);
+        }
+
+        int orphansRecovered = 0;
+        try {
+            orphansRecovered = recoverOrphanedJobs(now);
+        } catch (RuntimeException ex) {
+            logger.error("Orphan recovery pass failed", ex);
+        }
+
+        int outboxRecovered = 0;
+        try {
+            outboxRecovered = recoverOutboxSubmissions(now);
+        } catch (RuntimeException ex) {
+            logger.error("Outbox recovery pass failed", ex);
+        }
+
         return new CycleResult(retryCounts[0], retryCounts[1], orphansRecovered, outboxRecovered);
     }
 
@@ -165,7 +183,7 @@ public final class RetryJanitor implements AutoCloseable {
                     now,
                     nextAttempt);
             try {
-                String messageId = jobQueue.publish(message);
+                String messageId = jobQueue.publishSubmission(message);
                 repository.removeOutboxSubmission(job.jobId(), nextAttempt);
                 logger.info("Requeued job {} for attempt {} (messageId={})",
                         job.jobId(), nextAttempt, messageId);
@@ -216,7 +234,7 @@ public final class RetryJanitor implements AutoCloseable {
                     "OrphanedAttempt",
                     "No active Kubernetes pod found after grace period",
                     retryAt);
-            if (repository.completeAttempt(outcome)) {
+            if (repository.completeOrphanedAttempt(outcome, job.state(), job.observedUpdatedAt())) {
                 recovered++;
                 logger.warn("Recovered orphaned job {} attempt {} ({} -> {})",
                         job.jobId(), job.attemptCount(), job.state(), next);
@@ -242,9 +260,7 @@ public final class RetryJanitor implements AutoCloseable {
                     entry.submittedAt(),
                     entry.attempt());
             try {
-                String messageId = entry.attempt() == 1
-                        ? jobQueue.publishSubmission(message)
-                        : jobQueue.publish(message);
+                String messageId = jobQueue.publishSubmission(message);
                 repository.removeOutboxSubmission(entry.jobId(), entry.attempt());
                 recovered++;
                 logger.info("Recovered outbox submission for job {} attempt {} (messageId={})",

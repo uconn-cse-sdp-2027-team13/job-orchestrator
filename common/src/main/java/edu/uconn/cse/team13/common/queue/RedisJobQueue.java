@@ -77,7 +77,7 @@ public final class RedisJobQueue implements JobQueue, AutoCloseable {
     public String publishSubmission(JobMessage message) {
         Objects.requireNonNull(message, "message must not be null");
         List<String> args = new ArrayList<>();
-        args.add(message.jobId().toString());
+        args.add(message.jobId() + ":" + message.attempt());
         JobMessageCodec.encode(message).forEach((field, value) -> {
             args.add(field);
             args.add(value);

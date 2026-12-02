@@ -132,20 +132,49 @@ public final class JdbcStatusRepository implements StatusRepository {
 
     @Override
     public boolean completeAttempt(AttemptOutcome o) {
+        return executeAttemptCompletion(
+                o,
+                "WHERE job_id = ? AND attempt_count = ? AND state IN (?, ?)",
+                (ps, startIdx) -> {
+                    ps.setString(startIdx, o.jobId().toString());
+                    ps.setInt(startIdx + 1, o.attempt());
+                    ps.setString(startIdx + 2, JobState.DISPATCHED.name());
+                    ps.setString(startIdx + 3, JobState.RUNNING.name());
+                });
+    }
+
+    @Override
+    public boolean completeOrphanedAttempt(
+            AttemptOutcome o, JobState expectedState, Instant expectedUpdatedAt) {
+        String updatedAtClause = expectedUpdatedAt == null ? "updated_at IS NULL" : "updated_at = ?";
+        return executeAttemptCompletion(
+                o,
+                "WHERE job_id = ? AND attempt_count = ? AND state = ? AND " + updatedAtClause,
+                (ps, startIdx) -> {
+                    ps.setString(startIdx, o.jobId().toString());
+                    ps.setInt(startIdx + 1, o.attempt());
+                    ps.setString(startIdx + 2, expectedState.name());
+                    if (expectedUpdatedAt != null) {
+                        setInstant(ps, startIdx + 3, expectedUpdatedAt);
+                    }
+                });
+    }
+
+    private boolean executeAttemptCompletion(
+            AttemptOutcome o, String whereClause, WhereBinder whereBinder) {
         boolean finishesJob = o.newState() == JobState.SUCCEEDED || o.newState() == JobState.DEAD_LETTERED;
-        String sql = finishesJob
+        String sql = (finishesJob
                 ? """
                   UPDATE job
                   SET state = ?, started_at = COALESCE(started_at, ?), finished_at = ?,
                       retry_at = NULL, last_error = COALESCE(?, last_error), updated_at = CURRENT_TIMESTAMP(3)
-                  WHERE job_id = ? AND attempt_count = ? AND state IN (?, ?)
                   """
                 : """
                   UPDATE job
                   SET state = ?, started_at = COALESCE(started_at, ?), retry_at = ?,
                       last_error = COALESCE(?, last_error), updated_at = CURRENT_TIMESTAMP(3)
-                  WHERE job_id = ? AND attempt_count = ? AND state IN (?, ?)
-                  """;
+                  """)
+                + whereClause;
 
         try (Connection c = dataSource.getConnection()) {
             c.setAutoCommit(false);
@@ -161,10 +190,7 @@ public final class JdbcStatusRepository implements StatusRepository {
                         setInstant(ps, i++, o.retryAt());
                     }
                     ps.setString(i++, truncate(o.lastError()));
-                    ps.setString(i++, o.jobId().toString());
-                    ps.setInt(i++, o.attempt());
-                    ps.setString(i++, JobState.DISPATCHED.name());
-                    ps.setString(i, JobState.RUNNING.name());
+                    whereBinder.bind(ps, i);
                     applied = ps.executeUpdate() == 1;
                 }
                 if (applied) {
@@ -181,6 +207,11 @@ public final class JdbcStatusRepository implements StatusRepository {
         } catch (SQLException ex) {
             throw new IllegalStateException("Failed to complete attempt for " + o.jobId(), ex);
         }
+    }
+
+    @FunctionalInterface
+    private interface WhereBinder {
+        void bind(PreparedStatement ps, int startIndex) throws SQLException;
     }
 
     @Override
@@ -212,8 +243,8 @@ public final class JdbcStatusRepository implements StatusRepository {
                      """
                      SELECT job_id, file_name, file_path, attempt_count, max_attempts, last_error
                      FROM job
-                     WHERE state = ? AND retry_at IS NOT NULL AND retry_at <= ?
-                     ORDER BY retry_at ASC, created_at ASC
+                     WHERE state = ? AND (retry_at IS NULL OR retry_at <= ?)
+                     ORDER BY COALESCE(retry_at, created_at) ASC, created_at ASC
                      LIMIT ?
                      """)) {
             ps.setString(1, JobState.RETRY_WAIT.name());
@@ -318,7 +349,7 @@ public final class JdbcStatusRepository implements StatusRepository {
         try (Connection c = dataSource.getConnection();
              PreparedStatement ps = c.prepareStatement(
                      """
-                     SELECT job_id, attempt_count, max_attempts, state, k8s_job_name, started_at
+                     SELECT job_id, attempt_count, max_attempts, state, k8s_job_name, started_at, updated_at
                      FROM job
                      WHERE state IN (?, ?) AND COALESCE(updated_at, started_at, created_at) <= ?
                      ORDER BY COALESCE(updated_at, started_at, created_at) ASC
@@ -339,7 +370,8 @@ public final class JdbcStatusRepository implements StatusRepository {
                             maxAttempts,
                             JobState.valueOf(rs.getString("state")),
                             rs.getString("k8s_job_name"),
-                            getInstant(rs, "started_at")));
+                            getInstant(rs, "started_at"),
+                            getInstant(rs, "updated_at")));
                 }
             }
             return result;

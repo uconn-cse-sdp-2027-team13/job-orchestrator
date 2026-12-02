@@ -109,10 +109,12 @@ public final class MysqlJobRepository implements JobRepository {
                      SELECT o.job_id, o.submitted_at, o.schema_version, o.attempt, j.file_name, j.file_path
                      FROM job_submission_outbox o
                      JOIN job j ON j.job_id = o.job_id
+                     WHERE o.attempt = 1 AND j.state = ?
                      ORDER BY o.submitted_at, o.job_id
                      LIMIT ?
                      """)) {
-            statement.setInt(1, limit);
+            statement.setString(1, JobState.QUEUED.name());
+            statement.setInt(2, limit);
             try (ResultSet rs = statement.executeQuery()) {
                 List<JobMessage> submissions = new ArrayList<>();
                 while (rs.next()) {
@@ -133,13 +135,20 @@ public final class MysqlJobRepository implements JobRepository {
 
     @Override
     public void removePendingSubmission(UUID jobId) {
+        removePendingSubmission(jobId, 1);
+    }
+
+    @Override
+    public void removePendingSubmission(UUID jobId, int attempt) {
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(
-                     "DELETE FROM job_submission_outbox WHERE job_id = ?")) {
+                     "DELETE FROM job_submission_outbox WHERE job_id = ? AND attempt = ?")) {
             statement.setString(1, jobId.toString());
+            statement.setInt(2, attempt);
             statement.executeUpdate();
         } catch (SQLException ex) {
-            throw new IllegalStateException("Failed to remove submission for jobId=" + jobId, ex);
+            throw new IllegalStateException(
+                    "Failed to remove submission for jobId=" + jobId + " attempt=" + attempt, ex);
         }
     }
 

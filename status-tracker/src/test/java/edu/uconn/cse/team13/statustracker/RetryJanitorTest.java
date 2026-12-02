@@ -139,15 +139,16 @@ class RetryJanitorTest {
         clock.advance(Duration.ofSeconds(59));
         CycleResult early = janitor.runOnce();
         assertEquals(0, early.requeued());
-        assertTrue(jobQueue.published.isEmpty());
+        assertTrue(jobQueue.submissions.isEmpty());
 
-        // At +60s, janitor requeues for attempt 2
+        // At +60s, janitor requeues for attempt 2 via idempotent publishSubmission
         clock.advance(Duration.ofSeconds(1));
         CycleResult retry1 = janitor.runOnce();
         assertEquals(1, retry1.requeued());
-        assertEquals(1, jobQueue.published.size());
-        assertEquals(2, jobQueue.published.get(0).attempt());
-        assertEquals(jobId, jobQueue.published.get(0).jobId());
+        assertEquals(1, jobQueue.submissions.size());
+        assertEquals(2, jobQueue.submissions.get(0).attempt());
+        assertEquals(jobId, jobQueue.submissions.get(0).jobId());
+        assertTrue(jobQueue.published.isEmpty());
         assertEquals(JobState.QUEUED, repository.findJob(jobId).orElseThrow().state());
         assertEquals(2, repository.findJob(jobId).orElseThrow().attemptCount());
 
@@ -163,14 +164,14 @@ class RetryJanitorTest {
         clock.advance(Duration.ofSeconds(1));
         CycleResult retry2 = janitor.runOnce();
         assertEquals(1, retry2.requeued());
-        assertEquals(2, jobQueue.published.size());
-        assertEquals(3, jobQueue.published.get(1).attempt());
+        assertEquals(2, jobQueue.submissions.size());
+        assertEquals(3, jobQueue.submissions.get(1).attempt());
 
         // Simulate dispatch + failure of attempt 3 -> exhausted max_attempts (3) -> DEAD_LETTERED
         markDispatched(jobId, 3);
         assertEquals(Optional.of(JobState.DEAD_LETTERED),
                 processor.handle(Pods.failed(jobId, 3, 10, "TransientError"), PodEventType.OBSERVED));
-        assertEquals(2, jobQueue.published.size());
+        assertEquals(2, jobQueue.submissions.size());
     }
 
     @Test
@@ -183,7 +184,7 @@ class RetryJanitorTest {
 
         assertEquals(0, result.requeued());
         assertEquals(1, result.deadLettered());
-        assertTrue(jobQueue.published.isEmpty());
+        assertTrue(jobQueue.submissions.isEmpty());
         assertEquals(JobState.DEAD_LETTERED, repository.findJob(jobId).orElseThrow().state());
     }
 
@@ -224,16 +225,63 @@ class RetryJanitorTest {
         assertEquals(0, first.outboxRecovered());
         assertEquals(JobState.QUEUED, repository.findJob(retryJobId).orElseThrow().state());
 
-        // Advance past outbox grace period and restore Redis; both outbox entries are recovered
+        // Advance past outbox grace period and restore Redis; both outbox entries are recovered idempotently
         clock.advance(Duration.ofSeconds(15));
         jobQueue.failNextPublish = false;
         CycleResult second = janitor.runOnce();
         assertEquals(2, second.outboxRecovered());
-        assertEquals(1, jobQueue.submissions.size());
+        assertEquals(2, jobQueue.submissions.size());
         assertEquals(apiJobId, jobQueue.submissions.get(0).jobId());
-        assertEquals(1, jobQueue.published.size());
-        assertEquals(retryJobId, jobQueue.published.get(0).jobId());
-        assertEquals(2, jobQueue.published.get(0).attempt());
+        assertEquals(1, jobQueue.submissions.get(0).attempt());
+        assertEquals(retryJobId, jobQueue.submissions.get(1).jobId());
+        assertEquals(2, jobQueue.submissions.get(1).attempt());
+        assertTrue(jobQueue.published.isEmpty());
+        assertEquals(0, countTable("job_submission_outbox"));
+    }
+
+    @Test
+    void requeuesLegacyRetryWaitRowWithNullRetryAt() throws SQLException {
+        UUID jobId = UUID.randomUUID();
+        insertJob(jobId, "legacy.csv", "jobs/legacy.csv", JobState.RETRY_WAIT, 1, 3, T0, T0);
+
+        CycleResult result = janitor.runOnce();
+
+        assertEquals(1, result.requeued());
+        assertEquals(1, jobQueue.submissions.size());
+        assertEquals(2, jobQueue.submissions.get(0).attempt());
+        assertEquals(JobState.QUEUED, repository.findJob(jobId).orElseThrow().state());
+    }
+
+    @Test
+    void orphanRecoverySkipsAttemptThatTransitionedToRunningDuringPodListing() throws SQLException {
+        UUID jobId = UUID.randomUUID();
+        insertJob(jobId, "race.csv", "jobs/race.csv", JobState.DISPATCHED, 1, 3, T0, T0);
+        clock.advance(Duration.ofSeconds(130));
+        podSource.onList = () -> repository.markRunning(jobId, 1, clock.instant());
+
+        CycleResult result = janitor.runOnce();
+
+        assertEquals(0, result.orphansRecovered());
+        assertEquals(JobState.RUNNING, repository.findJob(jobId).orElseThrow().state());
+        assertEquals(0, countAttempts(jobId));
+    }
+
+    @Test
+    void kubernetesListingFailureDoesNotBlockRetryOrOutboxRecovery() throws SQLException {
+        UUID staleJobId = UUID.randomUUID();
+        UUID outboxJobId = UUID.randomUUID();
+        insertJob(staleJobId, "stale.csv", "jobs/stale.csv", JobState.RUNNING, 1, 3, T0, T0);
+        insertJob(outboxJobId, "outbox.csv", "jobs/outbox.csv", JobState.QUEUED, 0, 3, T0, T0);
+        insertOutbox(outboxJobId, T0, 1);
+        clock.advance(Duration.ofSeconds(130));
+        podSource.failList = true;
+
+        CycleResult result = janitor.runOnce();
+
+        assertEquals(0, result.orphansRecovered());
+        assertEquals(1, result.outboxRecovered());
+        assertEquals(1, jobQueue.submissions.size());
+        assertEquals(outboxJobId, jobQueue.submissions.get(0).jobId());
         assertEquals(0, countTable("job_submission_outbox"));
     }
 
@@ -356,9 +404,17 @@ class RetryJanitorTest {
 
     private static final class FakePodSource implements PodSource {
         List<PodSnapshot> pods = List.of();
+        boolean failList;
+        Runnable onList;
 
         @Override
         public PodListing listPods() {
+            if (failList) {
+                throw new IllegalStateException("simulated k8s outage");
+            }
+            if (onList != null) {
+                onList.run();
+            }
             return new PodListing(pods, "1");
         }
 
