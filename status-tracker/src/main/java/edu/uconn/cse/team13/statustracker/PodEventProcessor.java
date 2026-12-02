@@ -1,5 +1,6 @@
 package edu.uconn.cse.team13.statustracker;
 
+import edu.uconn.cse.team13.common.logging.JobLogContext;
 import edu.uconn.cse.team13.common.model.JobState;
 import edu.uconn.cse.team13.statustracker.StatusRepository.AttemptOutcome;
 import edu.uconn.cse.team13.statustracker.StatusRepository.JobRecord;
@@ -53,6 +54,18 @@ public final class PodEventProcessor {
      * @return the new job state if this pod moved the job, otherwise empty
      */
     public synchronized Optional<JobState> handle(PodSnapshot pod, PodEventType type) {
+        String step = type == PodEventType.RECONCILED ? "reconcile-pod" : "handle-pod-event";
+        try (var ignored = JobLogContext.open("status-tracker", step, pod.jobId(), pod.attempt())) {
+            try {
+                return processPodEvent(pod, type);
+            } catch (RuntimeException ex) {
+                logger.error("Failed to process event for pod {}", pod.podName(), ex);
+                throw ex;
+            }
+        }
+    }
+
+    private Optional<JobState> processPodEvent(PodSnapshot pod, PodEventType type) {
         if (!pod.hasJobIdentity()) {
             logger.warn("Ignoring pod {} without valid job-id/attempt labels", pod.podName());
             return Optional.empty();
@@ -108,7 +121,11 @@ public final class PodEventProcessor {
                 job.jobId(), job.attemptCount(), JobState.SUCCEEDED,
                 pod.podName(), pod.nodeName(), pod.startedAt(), endedAt(pod),
                 pod.exitCode() != null ? pod.exitCode() : ExitCodePolicy.SUCCESS, null, null);
-        return apply(outcome);
+        if (repository.completeAttempt(outcome)) {
+            logger.info("Job attempt succeeded");
+            return Optional.of(JobState.SUCCEEDED);
+        }
+        return Optional.empty();
     }
 
     private Optional<JobState> failed(PodSnapshot pod, JobRecord job) {
@@ -135,20 +152,23 @@ public final class PodEventProcessor {
                 job.jobId(), job.attemptCount(), next,
                 pod.podName(), pod.nodeName(), pod.startedAt(), endedAt(pod),
                 exitCode, reason, lastError);
-        Optional<JobState> applied = apply(outcome);
-        if (applied.isPresent() && next == JobState.RETRY_WAIT) {
-            logger.info("job {} attempt {} failed ({}); next attempt after about {}",
-                    job.jobId(), job.attemptCount(), reason, retryPolicy.backoff(job.attemptCount()));
+        if (!repository.completeAttempt(outcome)) {
+            return Optional.empty();
         }
-        return applied;
-    }
 
-    private Optional<JobState> apply(AttemptOutcome outcome) {
-        if (repository.completeAttempt(outcome)) {
-            logger.info("job {} attempt {} -> {}", outcome.jobId(), outcome.attempt(), outcome.newState());
-            return Optional.of(outcome.newState());
+        var event = logger.atWarn()
+                .addKeyValue("podName", pod.podName())
+                .addKeyValue("reason", reason)
+                .addKeyValue("detail", detail)
+                .addKeyValue("exitCode", exitCode)
+                .addKeyValue("nextState", next);
+        if (next == JobState.RETRY_WAIT) {
+            event.addKeyValue("retryDelayMs", retryPolicy.backoff(job.attemptCount()).toMillis())
+                    .log("Job attempt failed and is eligible for retry");
+        } else {
+            event.log("Job attempt failed and was dead-lettered");
         }
-        return Optional.empty();
+        return Optional.of(next);
     }
 
     private Instant endedAt(PodSnapshot pod) {

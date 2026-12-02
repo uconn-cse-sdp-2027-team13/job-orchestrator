@@ -8,6 +8,7 @@ import edu.uconn.cse.team13.common.api.JobStatusResponse;
 import edu.uconn.cse.team13.common.api.PodEventsResponse;
 import edu.uconn.cse.team13.common.api.SubmitJobRequest;
 import edu.uconn.cse.team13.common.api.SubmitJobResponse;
+import edu.uconn.cse.team13.common.logging.JobLogContext;
 import edu.uconn.cse.team13.common.model.JobMessage;
 import edu.uconn.cse.team13.common.model.JobState;
 import edu.uconn.cse.team13.common.queue.JobQueue;
@@ -101,55 +102,69 @@ public class ApiService {
         if (!hasFilePath && !hasRecordCount) {
             throw new IllegalArgumentException("Either filePath or recordCount must be provided");
         }
+        if (hasRecordCount && request.recordCount() < 1) {
+            throw new IllegalArgumentException("recordCount must be at least 1");
+        }
 
         UUID jobId = UUID.randomUUID();
-        String fileName;
-        String filePath;
+        int attempt = 1;
+        try (var context = JobLogContext.open("api", "prepare-input", jobId, attempt)) {
+            JobMessage message;
+            try {
+                String fileName;
+                String filePath;
+                if (hasRecordCount) {
+                    fileName = (request.fileName() != null && !request.fileName().isBlank())
+                            ? request.fileName().trim()
+                            : "payments_" + jobId + ".csv";
+                    filePath = "api-jobs/" + jobId + "/input.csv";
+                    uploadSyntheticCsv(jobId, filePath, request.recordCount());
+                } else {
+                    filePath = request.filePath().trim();
+                    fileName = (request.fileName() != null && !request.fileName().isBlank())
+                            ? request.fileName().trim()
+                            : extractFileName(filePath);
+                    requireExistingObject(filePath);
+                }
 
-        if (hasRecordCount) {
-            int recordCount = request.recordCount();
-            if (recordCount < 1) {
-                throw new IllegalArgumentException("recordCount must be at least 1");
+                Instant submittedAt = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
+                message = new JobMessage(
+                        JobMessage.CURRENT_SCHEMA_VERSION, jobId, fileName, filePath, submittedAt, attempt);
+                context.step("save-submission");
+                repository.createJobWithSubmission(message);
+            } catch (RuntimeException ex) {
+                logger.error("Failed to prepare job submission", ex);
+                throw ex;
             }
-            fileName = (request.fileName() != null && !request.fileName().isBlank())
-                    ? request.fileName().trim()
-                    : "payments_" + jobId + ".csv";
-            filePath = "api-jobs/" + jobId + "/input.csv";
-            uploadSyntheticCsv(jobId, filePath, recordCount);
-        } else {
-            filePath = request.filePath().trim();
-            fileName = (request.fileName() != null && !request.fileName().isBlank())
-                    ? request.fileName().trim()
-                    : extractFileName(filePath);
-            requireExistingObject(filePath);
-        }
 
-        Instant submittedAt = Instant.now(clock).truncatedTo(ChronoUnit.MICROS);
-        JobMessage message = new JobMessage(
-                JobMessage.CURRENT_SCHEMA_VERSION,
-                jobId,
-                fileName,
-                filePath,
-                submittedAt,
-                1);
-        repository.createJobWithSubmission(message);
-
-        String messageId = null;
-        try {
-            messageId = deliverSubmission(message);
-        } catch (RuntimeException ex) {
-            logger.warn("Job {} saved for retry after delivery failed: {}", jobId, ex.getMessage());
+            context.step("publish-submission");
+            String messageId = null;
+            try {
+                messageId = deliverSubmission(message);
+            } catch (RuntimeException ex) {
+                logger.atWarn().setCause(ex).addKeyValue("reason", ex.getMessage())
+                        .log("Job saved for retry after delivery failed");
+            }
+            return new SubmitJobResponse(
+                    jobId, message.fileName(), message.filePath(), JobState.QUEUED, message.submittedAt(), messageId);
         }
-        return new SubmitJobResponse(jobId, fileName, filePath, JobState.QUEUED, submittedAt, messageId);
     }
 
     void retryPendingSubmissions() {
         try {
             for (JobMessage message : repository.findPendingSubmissions(SUBMISSION_RETRY_BATCH_SIZE)) {
-                deliverSubmission(message);
+                try (var ignored = JobLogContext.open("api", "retry-submission", message.jobId(), message.attempt())) {
+                    try {
+                        deliverSubmission(message);
+                    } catch (RuntimeException ex) {
+                        logger.atWarn().setCause(ex).addKeyValue("reason", ex.getMessage())
+                                .log("Retry failed for pending job submission");
+                        return;
+                    }
+                }
             }
         } catch (RuntimeException ex) {
-            logger.warn("Could not deliver pending job submissions: {}", ex.getMessage());
+            logger.warn("Could not load pending job submissions", ex);
         }
     }
 
@@ -159,7 +174,7 @@ public class ApiService {
             throw new IllegalStateException("Broker returned no message ID for jobId=" + message.jobId());
         }
         repository.removePendingSubmission(message.jobId());
-        logger.info("Published job jobId={}, messageId={}", message.jobId(), messageId);
+        logger.atInfo().addKeyValue("messageId", messageId).log("Published job submission");
         return messageId;
     }
 

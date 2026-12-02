@@ -1,7 +1,7 @@
 package edu.uconn.cse.team13.producer;
 
 import edu.uconn.cse.team13.common.db.DataSourceFactory;
-import edu.uconn.cse.team13.common.model.JobMessage;
+import edu.uconn.cse.team13.common.logging.ServiceLogging;
 import edu.uconn.cse.team13.common.queue.JobQueue;
 import edu.uconn.cse.team13.common.queue.RedisJobQueue;
 import edu.uconn.cse.team13.common.queue.RedisJobQueueConfig;
@@ -31,6 +31,7 @@ public final class ProducerApplication {
     }
 
     public static void main(String[] args) {
+        ServiceLogging.initialize(logger);
         ProducerConfig config = ProducerConfig.fromEnv(System.getenv());
         logger.info("Starting ProducerApplication with s3Endpoint={}, s3Bucket={}, recordCount={}, oneShot={}, intervalSeconds={}",
                 config.storage().endpoint(), config.storage().bucket(),
@@ -52,8 +53,7 @@ public final class ProducerApplication {
         if (config.oneShot() || config.intervalSeconds() <= 0) {
             logger.info("Executing one-shot synthetic job generation (recordCount={})...", config.recordCount());
             try {
-                JobMessage message = producerService.produceAndPublishSyntheticJob(config.recordCount());
-                logger.info("Successfully produced and published job {} for file {}", message.jobId(), message.fileName());
+                producerService.produceAndPublishSyntheticJob(config.recordCount());
             } finally {
                 try {
                     queue.close();

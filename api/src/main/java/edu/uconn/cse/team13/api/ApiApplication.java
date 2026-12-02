@@ -1,6 +1,7 @@
 package edu.uconn.cse.team13.api;
 
 import edu.uconn.cse.team13.common.db.DataSourceFactory;
+import edu.uconn.cse.team13.common.logging.ServiceLogging;
 import edu.uconn.cse.team13.common.queue.RedisJobQueue;
 import edu.uconn.cse.team13.common.queue.RedisJobQueueConfig;
 import edu.uconn.cse.team13.common.repository.JobRepository;
@@ -29,6 +30,7 @@ public final class ApiApplication {
     }
 
     public static void main(String[] args) throws IOException {
+        ServiceLogging.initialize(logger);
         ApiConfig config = ApiConfig.fromEnv(System.getenv());
         logger.info("Starting ApiApplication on {}:{} with s3Endpoint={}, s3Bucket={}",
                 config.host(), config.port(),

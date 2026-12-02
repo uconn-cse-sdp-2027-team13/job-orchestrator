@@ -139,7 +139,7 @@ public final class StatusTrackerService implements AutoCloseable {
                         : PodEventType.OBSERVED;
                 processor.handle(change.pod(), type);
             } catch (RuntimeException ex) {
-                logger.error("Failed to handle change for pod {}; re-listing", change.pod().podName(), ex);
+                logger.info("Re-listing pods after event processing failed");
                 restartSignal.offer(this);
             }
         }
@@ -148,7 +148,7 @@ public final class StatusTrackerService implements AutoCloseable {
         public void onClosed(Throwable cause) {
             if (!stopped) {
                 if (cause != null) {
-                    logger.warn("Pod watch closed: {}; re-listing", cause.toString());
+                    logger.warn("Pod watch closed; re-listing", cause);
                 } else {
                     logger.info("Pod watch closed; re-listing");
                 }

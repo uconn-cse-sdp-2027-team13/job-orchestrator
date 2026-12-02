@@ -1,12 +1,13 @@
 package edu.uconn.cse.team13.consumer;
 
 import edu.uconn.cse.team13.common.capacity.JobCapacity;
+import edu.uconn.cse.team13.common.logging.JobLogContext;
 import edu.uconn.cse.team13.common.model.JobMessage;
+import edu.uconn.cse.team13.common.queue.InvalidQueueMessageException;
 import edu.uconn.cse.team13.common.queue.JobQueue;
 import edu.uconn.cse.team13.common.queue.QueuedJob;
 import edu.uconn.cse.team13.common.repository.JobRepository;
 import edu.uconn.cse.team13.common.scheduler.JobScheduler;
-import edu.uconn.cse.team13.common.queue.InvalidQueueMessageException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -76,10 +77,9 @@ public class ConsumerService {
         try {
             next = queue.readNext(readBlockTimeout);
         } catch (InvalidQueueMessageException ex) {
-            logger.error(
-                    "Malformed queue entry {}; leaving unacked for recovery/DLQ handling",
-                    ex.queueMessageId(),
-                    ex);
+            logger.atError().setCause(ex)
+                    .addKeyValue("queueMessageId", ex.queueMessageId())
+                    .log("Malformed queue entry; leaving unacked for recovery/DLQ handling");
             return DispatchStepResult.INVALID_MESSAGE;
         }
 
@@ -92,25 +92,26 @@ public class ConsumerService {
 
     private DispatchStepResult dispatch(QueuedJob queued) {
         JobMessage message = queued.message();
-        try {
-            validateMessage(message);
-            String kubernetesJobName = scheduler.submit(message);
-            jobRepository.markDispatched(message.jobId(), message.attempt(), kubernetesJobName);
-            queue.acknowledge(queued.queueMessageId());
-            logger.info(
-                    "Dispatched jobId={} attempt={} k8sJob={} queueMessageId={}",
-                    message.jobId(),
-                    message.attempt(),
-                    kubernetesJobName,
-                    queued.queueMessageId());
-            return DispatchStepResult.DISPATCHED;
-        } catch (RuntimeException ex) {
-            logger.error(
-                    "Dispatch failed for jobId={} queueMessageId={}; leaving unacked",
-                    message.jobId(),
-                    queued.queueMessageId(),
-                    ex);
-            return DispatchStepResult.DISPATCH_FAILED;
+        try (var context = JobLogContext.open("consumer", "validate-message", message.jobId(), message.attempt())) {
+            try {
+                validateMessage(message);
+                context.step("submit-job");
+                String kubernetesJobName = scheduler.submit(message);
+                context.step("mark-dispatched");
+                jobRepository.markDispatched(message.jobId(), message.attempt(), kubernetesJobName);
+                context.step("acknowledge-message");
+                queue.acknowledge(queued.queueMessageId());
+                logger.atInfo()
+                        .addKeyValue("kubernetesJobName", kubernetesJobName)
+                        .addKeyValue("queueMessageId", queued.queueMessageId())
+                        .log("Dispatched job");
+                return DispatchStepResult.DISPATCHED;
+            } catch (RuntimeException ex) {
+                logger.atError().setCause(ex)
+                        .addKeyValue("queueMessageId", queued.queueMessageId())
+                        .log("Dispatch failed; leaving queue entry unacked");
+                return DispatchStepResult.DISPATCH_FAILED;
+            }
         }
     }
 

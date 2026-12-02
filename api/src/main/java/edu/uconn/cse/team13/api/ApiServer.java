@@ -10,6 +10,7 @@ import edu.uconn.cse.team13.common.api.ErrorResponse;
 import edu.uconn.cse.team13.common.api.HealthResponse;
 import edu.uconn.cse.team13.common.api.SubmitJobRequest;
 import edu.uconn.cse.team13.common.api.SubmitJobResponse;
+import edu.uconn.cse.team13.common.logging.JobLogContext;
 import edu.uconn.cse.team13.common.model.JobState;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -96,6 +97,7 @@ public final class ApiServer implements AutoCloseable {
     }
 
     private void handleJobs(HttpExchange exchange) throws IOException {
+        UUID jobId = null;
         try {
             String path = normalizePath(exchange.getRequestURI().getPath());
             String method = exchange.getRequestMethod().toUpperCase();
@@ -122,7 +124,7 @@ public final class ApiServer implements AutoCloseable {
                     sendError(exchange, 405, "Method not allowed");
                     return;
                 }
-                UUID jobId = parseUuid(segments[0]);
+                jobId = parseUuid(segments[0]);
                 var details = service.getJobStatus(jobId);
                 if (details.isEmpty()) {
                     sendError(exchange, 404, "Job not found: " + jobId);
@@ -137,7 +139,7 @@ public final class ApiServer implements AutoCloseable {
                     sendError(exchange, 405, "Method not allowed");
                     return;
                 }
-                UUID jobId = parseUuid(segments[0]);
+                jobId = parseUuid(segments[0]);
                 switch (segments[1]) {
                     case "attempts" -> {
                         var attempts = service.getJobAttempts(jobId);
@@ -164,7 +166,9 @@ public final class ApiServer implements AutoCloseable {
         } catch (IllegalArgumentException ex) {
             sendError(exchange, 400, ex.getMessage());
         } catch (Exception ex) {
-            handleUnexpected(exchange, ex);
+            try (var ignored = JobLogContext.open("api", "handle-jobs-request", jobId, null)) {
+                handleUnexpected(exchange, ex);
+            }
         }
     }
 
