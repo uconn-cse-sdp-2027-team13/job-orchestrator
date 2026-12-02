@@ -103,6 +103,7 @@ class PodEventProcessorTest {
         assertTrue(job.lastError.startsWith("OOMKilled"));
         assertEquals("OOMKilled", repo.attempts.get(0).failureReason());
         assertEquals(Integer.valueOf(137), repo.attempts.get(0).exitCode());
+        assertEquals(CLOCK.instant().plus(RetryPolicy.defaults().backoff(1)), repo.attempts.get(0).retryAt());
     }
 
     @Test
@@ -114,6 +115,7 @@ class PodEventProcessorTest {
 
         assertEquals(Optional.of(JobState.DEAD_LETTERED), result);
         assertNotNull(repo.jobs.get(jobId).finishedAt);
+        assertNull(repo.attempts.get(0).retryAt());
     }
 
     @Test

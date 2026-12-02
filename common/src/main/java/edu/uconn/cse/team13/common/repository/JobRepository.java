@@ -40,6 +40,11 @@ public interface JobRepository {
         throw new UnsupportedOperationException();
     }
 
+    /** Removes the publish intent for a specific attempt after the broker confirms delivery. */
+    default void removePendingSubmission(UUID jobId, int attempt) {
+        removePendingSubmission(jobId);
+    }
+
     /**
      * Records {@code QUEUED -> DISPATCHED} with the created Kubernetes Job name.
      * Idempotent when already {@code DISPATCHED} for the same {@code jobId}, attempt, and name.

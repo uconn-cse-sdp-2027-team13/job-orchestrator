@@ -45,6 +45,16 @@ class MysqlJobRepositoryTest {
                         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                     """);
+            statement.execute(
+                    """
+                    CREATE TABLE job_submission_outbox (
+                        job_id VARCHAR(36) PRIMARY KEY,
+                        submitted_at DATETIME(6) NOT NULL,
+                        schema_version INT NOT NULL,
+                        attempt INT NOT NULL,
+                        CONSTRAINT fk_submission_job FOREIGN KEY (job_id) REFERENCES job(job_id)
+                    )
+                    """);
         }
         repository = new MysqlJobRepository(dataSource);
     }
@@ -114,6 +124,38 @@ class MysqlJobRepositoryTest {
 
         RepositoryJobCapacity room = new RepositoryJobCapacity(repository, 3);
         assertTrue(room.hasAvailableSlot());
+    }
+
+    @Test
+    void apiOutboxOnlyClaimsAttemptOneAndDeletesMatchingAttempt() throws SQLException {
+        UUID initialJobId = UUID.randomUUID();
+        UUID retryJobId = UUID.randomUUID();
+        repository.createJob(initialJobId, "a.csv", "/a.csv");
+        repository.createJob(retryJobId, "b.csv", "/b.csv");
+        try (Connection connection = dataSource.getConnection();
+             Statement statement = connection.createStatement()) {
+            statement.execute("INSERT INTO job_submission_outbox (job_id, submitted_at, schema_version, attempt) VALUES ('"
+                    + initialJobId + "', CURRENT_TIMESTAMP(6), 1, 1)");
+            statement.execute("INSERT INTO job_submission_outbox (job_id, submitted_at, schema_version, attempt) VALUES ('"
+                    + retryJobId + "', CURRENT_TIMESTAMP(6), 1, 2)");
+        }
+
+        var pending = repository.findPendingSubmissions(10);
+        assertEquals(1, pending.size());
+        assertEquals(initialJobId, pending.get(0).jobId());
+        assertEquals(1, pending.get(0).attempt());
+
+        repository.removePendingSubmission(retryJobId, 1);
+        repository.removePendingSubmission(initialJobId, 1);
+
+        try (Connection connection = dataSource.getConnection();
+             Statement statement = connection.createStatement();
+             var rs = statement.executeQuery("SELECT job_id, attempt FROM job_submission_outbox")) {
+            assertTrue(rs.next());
+            assertEquals(retryJobId.toString(), rs.getString("job_id"));
+            assertEquals(2, rs.getInt("attempt"));
+            assertFalse(rs.next());
+        }
     }
 
     private void insertJob(UUID jobId, JobState state, int attempt, String k8sName)

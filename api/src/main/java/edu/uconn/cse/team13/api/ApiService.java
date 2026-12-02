@@ -158,7 +158,7 @@ public class ApiService {
         if (messageId == null) {
             throw new IllegalStateException("Broker returned no message ID for jobId=" + message.jobId());
         }
-        repository.removePendingSubmission(message.jobId());
+        repository.removePendingSubmission(message.jobId(), message.attempt());
         logger.info("Published job jobId={}, messageId={}", message.jobId(), messageId);
         return messageId;
     }

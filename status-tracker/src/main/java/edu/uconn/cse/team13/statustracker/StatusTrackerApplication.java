@@ -1,6 +1,8 @@
 package edu.uconn.cse.team13.statustracker;
 
 import edu.uconn.cse.team13.common.db.DataSourceFactory;
+import edu.uconn.cse.team13.common.queue.RedisJobQueue;
+import edu.uconn.cse.team13.common.queue.RedisJobQueueConfig;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.KubernetesClientBuilder;
 
@@ -22,22 +24,46 @@ public final class StatusTrackerApplication {
         KubernetesClient client = new KubernetesClientBuilder().build();
         PodSource podSource = new Fabric8PodSource(client, config.namespace(), config.workloadContainer());
 
+        Clock clock = Clock.systemUTC();
         PodEventProcessor processor = new PodEventProcessor(
                 repository,
                 config.retryPolicy(),
                 new ExitCodePolicy(config.nonRetriableExitCodes()),
-                Clock.systemUTC());
+                clock);
         Reconciler reconciler = new Reconciler(podSource, processor, repository);
 
         StatusTrackerService service = new StatusTrackerService(
                 podSource, processor, reconciler, config.minBackoff(), config.maxBackoff());
 
+        RedisJobQueue jobQueue = new RedisJobQueue(new RedisJobQueueConfig(
+                config.redisUri(),
+                config.streamKey(),
+                config.consumerGroup(),
+                config.consumerName()));
+        RetryJanitor janitor = new RetryJanitor(
+                repository,
+                jobQueue,
+                podSource,
+                config.retryPolicy(),
+                clock,
+                config.orphanGracePeriod(),
+                config.outboxGracePeriod());
+
         // Design doc 8.5: close the watch cleanly; startup reconciliation covers anything missed.
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            janitor.close();
             service.close();
+            jobQueue.close();
             client.close();
+            if (dataSource instanceof AutoCloseable closeable) {
+                try {
+                    closeable.close();
+                } catch (Exception ignored) {
+                }
+            }
         }, "status-tracker-shutdown"));
 
+        janitor.start(config.janitorInterval());
         service.start();
         service.awaitTermination();
     }

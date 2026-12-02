@@ -56,7 +56,16 @@ class JdbcStatusRepositoryTest {
                         started_at DATETIME(3),
                         finished_at DATETIME(3),
                         updated_at DATETIME(3),
+                        retry_at DATETIME(3),
                         last_error TEXT
+                    )""");
+            s.execute("""
+                    CREATE TABLE job_submission_outbox (
+                        job_id VARCHAR(36) PRIMARY KEY,
+                        submitted_at DATETIME(6) NOT NULL,
+                        schema_version INT NOT NULL,
+                        attempt INT NOT NULL,
+                        CONSTRAINT fk_submission_job FOREIGN KEY (job_id) REFERENCES job(job_id)
                     )""");
             s.execute("""
                     CREATE TABLE job_attempt (
@@ -233,6 +242,65 @@ class JdbcStatusRepositoryTest {
         insertJob(UUID.randomUUID(), JobState.RETRY_WAIT, 1, 3);
 
         assertEquals(2, repository.findActiveAttempts().size());
+    }
+
+    @Test
+    void completeAttemptPersistsRetryAtAndJanitorRequeuesDueRetry() throws SQLException {
+        insertJob(jobId, JobState.RUNNING, 1, 3);
+        Instant retryAt = T1.plusSeconds(60);
+
+        assertTrue(repository.completeAttempt(new AttemptOutcome(
+                jobId, 1, JobState.RETRY_WAIT, "pod-a", "node-1", T0, T1, 10, "Transient", "Transient: retry", retryAt)));
+        assertNotNull(readString("retry_at"));
+        assertTrue(repository.findDueRetries(T1.plusSeconds(30), 10).isEmpty());
+
+        var due = repository.findDueRetries(retryAt, 10);
+        assertEquals(1, due.size());
+        assertEquals(jobId, due.get(0).jobId());
+        assertEquals(1, due.get(0).attemptCount());
+
+        assertTrue(repository.requeueRetry(jobId, 1, 2, retryAt));
+        assertFalse(repository.requeueRetry(jobId, 1, 2, retryAt));
+
+        JobRecord updated = repository.findJob(jobId).orElseThrow();
+        assertEquals(JobState.QUEUED, updated.state());
+        assertEquals(2, updated.attemptCount());
+        assertNull(readString("retry_at"));
+        assertEquals(1, count("job_submission_outbox"));
+
+        repository.removeOutboxSubmission(jobId, 2);
+        assertEquals(0, count("job_submission_outbox"));
+    }
+
+    @Test
+    void completeOrphanedAttemptRequiresExactStateAndUpdatedAt() throws SQLException {
+        insertJob(jobId, JobState.DISPATCHED, 1, 3);
+        // updated_at is NULL on initial insert
+        AttemptOutcome wrongState = new AttemptOutcome(
+                jobId, 1, JobState.RETRY_WAIT, "k8s-1", null, T0, T1, null, "OrphanedAttempt", "missing", T1);
+        assertFalse(repository.completeOrphanedAttempt(wrongState, JobState.RUNNING, null));
+        assertFalse(repository.completeOrphanedAttempt(wrongState, JobState.DISPATCHED, T0));
+
+        // Matches state=DISPATCHED and updated_at=NULL
+        assertTrue(repository.completeOrphanedAttempt(wrongState, JobState.DISPATCHED, null));
+        assertEquals("RETRY_WAIT", readString("state"));
+        assertEquals(1, count("job_attempt"));
+
+        // Non-null updated_at mismatch vs match
+        UUID secondId = UUID.randomUUID();
+        insertJob(secondId, JobState.RUNNING, 1, 3);
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement("UPDATE job SET updated_at = ? WHERE job_id = ?")) {
+            ps.setTimestamp(1, java.sql.Timestamp.from(T0), java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")));
+            ps.setString(2, secondId.toString());
+            ps.executeUpdate();
+        }
+        AttemptOutcome secondOutcome = new AttemptOutcome(
+                secondId, 1, JobState.DEAD_LETTERED, "k8s-2", null, T0, T1, null, "OrphanedAttempt", "missing", null);
+        assertFalse(repository.completeOrphanedAttempt(secondOutcome, JobState.RUNNING, null));
+        assertFalse(repository.completeOrphanedAttempt(secondOutcome, JobState.RUNNING, T1));
+        assertTrue(repository.completeOrphanedAttempt(secondOutcome, JobState.RUNNING, T0));
+        assertEquals(2, count("job_attempt"));
     }
 
     private PodEventRecord event(PodEventType type, PodPhase phase) {
