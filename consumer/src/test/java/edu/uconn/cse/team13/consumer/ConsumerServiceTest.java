@@ -10,6 +10,7 @@ import edu.uconn.cse.team13.common.repository.JobRepository;
 import edu.uconn.cse.team13.common.scheduler.JobScheduler;
 import edu.uconn.cse.team13.common.queue.InvalidQueueMessageException;
 import org.junit.jupiter.api.Test;
+import org.slf4j.MDC;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -251,6 +252,70 @@ class ConsumerServiceTest {
         assertEquals(DispatchStepResult.DISPATCH_FAILED, consumer.processNext());
         assertEquals(List.of("read"), steps);
         assertTrue(deadLetters.isEmpty());
+    }
+
+    @Test
+    void processNextPropagatesMdcDuringDispatchAndQuarantineAndRestoresContext() {
+        JobMessage message = new JobMessage(
+                1,
+                UUID.randomUUID(),
+                "payments.csv",
+                "incoming/payments.csv",
+                NOW,
+                2);
+        List<Map<String, String>> dispatchMdc = new ArrayList<>();
+        JobQueue queue = singleMessageQueue("1-0", message, id -> dispatchMdc.add(MDC.getCopyOfContextMap()), new ArrayList<>());
+        JobScheduler scheduler = msg -> {
+            dispatchMdc.add(MDC.getCopyOfContextMap());
+            return "k8s-job";
+        };
+        JobRepository repository = new JobRepository() {
+            @Override
+            public void markDispatched(UUID jobId, int attempt, String kubernetesJobName) {
+                dispatchMdc.add(MDC.getCopyOfContextMap());
+            }
+
+            @Override
+            public int countActiveJobs() {
+                return 0;
+            }
+        };
+
+        MDC.clear();
+        ConsumerService consumer = newConsumer(queue, scheduler, repository, () -> true);
+        assertEquals(DispatchStepResult.DISPATCHED, consumer.processNext());
+        assertEquals(3, dispatchMdc.size());
+        assertEquals("submit-job", dispatchMdc.get(0).get("step"));
+        assertEquals("mark-dispatched", dispatchMdc.get(1).get("step"));
+        assertEquals("acknowledge-message", dispatchMdc.get(2).get("step"));
+        for (Map<String, String> snapshot : dispatchMdc) {
+            assertEquals("consumer", snapshot.get("component"));
+            assertEquals(message.jobId().toString(), snapshot.get("jobId"));
+            assertEquals("2", snapshot.get("attempt"));
+        }
+        assertNull(MDC.getCopyOfContextMap());
+
+        UUID poisonedJob = UUID.randomUUID();
+        List<Map<String, String>> quarantineMdc = new ArrayList<>();
+        JobQueue badQueue = throwingQueue(
+                new InvalidQueueMessageException("9-0", "bad", Map.of("jobId", poisonedJob.toString(), "attempt", "3"), null),
+                new ArrayList<>(),
+                new ArrayList<>(),
+                false);
+        JobRepository quarantineRepo = new RecordingRepository(new ArrayList<>(), true) {
+            @Override
+            public boolean markDeadLettered(UUID jobId, String reason) {
+                quarantineMdc.add(MDC.getCopyOfContextMap());
+                return super.markDeadLettered(jobId, reason);
+            }
+        };
+        assertEquals(DispatchStepResult.QUARANTINED, newConsumer(badQueue, msg -> "k8s", quarantineRepo, () -> true).processNext());
+        assertEquals(1, quarantineMdc.size());
+        assertEquals("consumer", quarantineMdc.get(0).get("component"));
+        assertEquals("quarantine-message", quarantineMdc.get(0).get("step"));
+        assertEquals(poisonedJob.toString(), quarantineMdc.get(0).get("jobId"));
+        assertEquals("3", quarantineMdc.get(0).get("attempt"));
+        assertNull(MDC.getCopyOfContextMap());
     }
 
     private static ConsumerService newConsumer(

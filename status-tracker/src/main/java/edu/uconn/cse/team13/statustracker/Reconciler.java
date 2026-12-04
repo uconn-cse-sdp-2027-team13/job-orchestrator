@@ -1,5 +1,6 @@
 package edu.uconn.cse.team13.statustracker;
 
+import edu.uconn.cse.team13.common.logging.JobLogContext;
 import edu.uconn.cse.team13.statustracker.PodSource.PodListing;
 import edu.uconn.cse.team13.statustracker.StatusRepository.ActiveAttempt;
 import org.slf4j.Logger;
@@ -54,8 +55,10 @@ public final class Reconciler {
         for (ActiveAttempt active : repository.findActiveAttempts()) {
             if (!podsPresent.contains(key(active.jobId(), active.attempt()))) {
                 withoutPod.add(active);
-                logger.warn("job {} attempt {} is {} in MySQL but has no pod in the cluster",
-                        active.jobId(), active.attempt(), active.state());
+                try (var ignored = JobLogContext.open(
+                        "status-tracker", "reconcile-pod", active.jobId(), active.attempt())) {
+                    logger.warn("Job is {} in MySQL but has no pod in the cluster", active.state());
+                }
             }
         }
 

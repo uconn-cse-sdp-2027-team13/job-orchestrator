@@ -1,6 +1,7 @@
 package edu.uconn.cse.team13.consumer;
 
 import edu.uconn.cse.team13.common.capacity.JobCapacity;
+import edu.uconn.cse.team13.common.logging.JobLogContext;
 import edu.uconn.cse.team13.common.model.JobMessage;
 import edu.uconn.cse.team13.common.queue.DeadLetterRecord;
 import edu.uconn.cse.team13.common.queue.InvalidQueueMessageException;
@@ -92,64 +93,75 @@ public class ConsumerService {
      * One dispatch step. Checks capacity before reading so a full cluster does not pull more work.
      */
     public DispatchStepResult processNext() {
-        if (!capacity.hasAvailableSlot()) {
-            logger.debug("At concurrent job capacity; skipping queue read");
-            return DispatchStepResult.WAITING_FOR_CAPACITY;
-        }
+        try (var ignored = JobLogContext.open("consumer", "poll-queue", null, null)) {
+            if (!capacity.hasAvailableSlot()) {
+                logger.debug("At concurrent job capacity; skipping queue read");
+                return DispatchStepResult.WAITING_FOR_CAPACITY;
+            }
 
-        Optional<QueuedJob> next;
-        try {
-            next = queue.readNext(readBlockTimeout);
-        } catch (InvalidQueueMessageException ex) {
-            logger.error("Malformed queue entry {}: {}", ex.queueMessageId(), ex.getMessage());
-            return quarantine(
-                    ex.queueMessageId(),
-                    ex.jobId().orElse(null),
-                    ex.attempt().orElse(null),
-                    ex.getMessage(),
-                    ex.rawFields());
-        }
+            Optional<QueuedJob> next;
+            try {
+                next = queue.readNext(readBlockTimeout);
+            } catch (InvalidQueueMessageException ex) {
+                try (var quarantineContext = JobLogContext.open(
+                        "consumer", "quarantine-message", ex.jobId().orElse(null), ex.attempt().orElse(null))) {
+                    logger.atError().setCause(ex)
+                            .addKeyValue("queueMessageId", ex.queueMessageId())
+                            .log("Malformed queue entry");
+                    return quarantine(
+                            ex.queueMessageId(),
+                            ex.jobId().orElse(null),
+                            ex.attempt().orElse(null),
+                            ex.getMessage(),
+                            ex.rawFields());
+                }
+            }
 
-        if (next.isEmpty()) {
-            return DispatchStepResult.IDLE;
-        }
+            if (next.isEmpty()) {
+                return DispatchStepResult.IDLE;
+            }
 
-        return dispatch(next.get());
+            return dispatch(next.get());
+        }
     }
 
     private DispatchStepResult dispatch(QueuedJob queued) {
         JobMessage message = queued.message();
-        Optional<String> invalid = validationError(message);
-        if (invalid.isPresent()) {
-            String reason = "Invalid job message at stream entry " + queued.queueMessageId()
-                    + ": " + invalid.get();
-            logger.error("Rejecting jobId={} queueMessageId={}: {}",
-                    message.jobId(), queued.queueMessageId(), invalid.get());
-            return quarantine(
-                    queued.queueMessageId(),
-                    message.jobId(),
-                    message.attempt(),
-                    reason,
-                    JobMessageCodec.encode(message));
-        }
-        try {
-            String kubernetesJobName = scheduler.submit(message);
-            jobRepository.markDispatched(message.jobId(), message.attempt(), kubernetesJobName);
-            queue.acknowledge(queued.queueMessageId());
-            logger.info(
-                    "Dispatched jobId={} attempt={} k8sJob={} queueMessageId={}",
-                    message.jobId(),
-                    message.attempt(),
-                    kubernetesJobName,
-                    queued.queueMessageId());
-            return DispatchStepResult.DISPATCHED;
-        } catch (RuntimeException ex) {
-            logger.error(
-                    "Dispatch failed for jobId={} queueMessageId={}; leaving unacked",
-                    message.jobId(),
-                    queued.queueMessageId(),
-                    ex);
-            return DispatchStepResult.DISPATCH_FAILED;
+        try (var context = JobLogContext.open("consumer", "validate-message", message.jobId(), message.attempt())) {
+            Optional<String> invalid = validationError(message);
+            if (invalid.isPresent()) {
+                String reason = "Invalid job message at stream entry " + queued.queueMessageId()
+                        + ": " + invalid.get();
+                context.step("quarantine-message");
+                logger.atError()
+                        .addKeyValue("queueMessageId", queued.queueMessageId())
+                        .addKeyValue("reason", invalid.get())
+                        .log("Rejecting invalid job message");
+                return quarantine(
+                        queued.queueMessageId(),
+                        message.jobId(),
+                        message.attempt(),
+                        reason,
+                        JobMessageCodec.encode(message));
+            }
+            try {
+                context.step("submit-job");
+                String kubernetesJobName = scheduler.submit(message);
+                context.step("mark-dispatched");
+                jobRepository.markDispatched(message.jobId(), message.attempt(), kubernetesJobName);
+                context.step("acknowledge-message");
+                queue.acknowledge(queued.queueMessageId());
+                logger.atInfo()
+                        .addKeyValue("kubernetesJobName", kubernetesJobName)
+                        .addKeyValue("queueMessageId", queued.queueMessageId())
+                        .log("Dispatched job");
+                return DispatchStepResult.DISPATCHED;
+            } catch (RuntimeException ex) {
+                logger.atError().setCause(ex)
+                        .addKeyValue("queueMessageId", queued.queueMessageId())
+                        .log("Dispatch failed; leaving queue entry unacked");
+                return DispatchStepResult.DISPATCH_FAILED;
+            }
         }
     }
 
@@ -177,17 +189,22 @@ public class ConsumerService {
             String deadLetterId = queue.publishDeadLetter(record);
 
             if (jobId != null && !jobRepository.markDeadLettered(jobId, reason)) {
-                logger.warn("jobId={} from quarantined entry {} is not QUEUED in MySQL; state left unchanged",
-                        jobId, queueMessageId);
+                logger.atWarn()
+                        .addKeyValue("queueMessageId", queueMessageId)
+                        .log("Quarantined job is not QUEUED in MySQL; state left unchanged");
             }
 
             queue.acknowledge(queueMessageId);
-            logger.warn("Quarantined queueMessageId={} jobId={} to dead-letter entry {}: {}",
-                    queueMessageId, jobId, deadLetterId, reason);
+            logger.atWarn()
+                    .addKeyValue("queueMessageId", queueMessageId)
+                    .addKeyValue("deadLetterId", deadLetterId)
+                    .addKeyValue("reason", reason)
+                    .log("Quarantined queue entry to dead-letter stream");
             return DispatchStepResult.QUARANTINED;
         } catch (RuntimeException ex) {
-            logger.error("Failed to quarantine queueMessageId={} jobId={}; leaving unacked",
-                    queueMessageId, jobId, ex);
+            logger.atError().setCause(ex)
+                    .addKeyValue("queueMessageId", queueMessageId)
+                    .log("Failed to quarantine queue entry; leaving unacked");
             return DispatchStepResult.INVALID_MESSAGE;
         }
     }

@@ -3,6 +3,7 @@ package edu.uconn.cse.team13.consumer;
 import edu.uconn.cse.team13.common.capacity.JobCapacity;
 import edu.uconn.cse.team13.common.capacity.RepositoryJobCapacity;
 import edu.uconn.cse.team13.common.db.DataSourceFactory;
+import edu.uconn.cse.team13.common.logging.ServiceLogging;
 import edu.uconn.cse.team13.common.queue.JobQueue;
 import edu.uconn.cse.team13.common.queue.RedisJobQueue;
 import edu.uconn.cse.team13.common.queue.RedisJobQueueConfig;
@@ -29,6 +30,7 @@ public final class ConsumerApplication {
     }
 
     public static void main(String[] args) {
+        ServiceLogging.initialize(logger);
         ConsumerConfig config = ConsumerConfig.fromEnv(System.getenv());
         logger.info("Starting ConsumerApplication with stream={}, dlqStream={}, group={}, consumerName={}, "
                         + "maxConcurrentJobs={}",

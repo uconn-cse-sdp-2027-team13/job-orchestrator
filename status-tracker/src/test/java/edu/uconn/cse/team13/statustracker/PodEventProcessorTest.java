@@ -3,12 +3,14 @@ package edu.uconn.cse.team13.statustracker;
 import edu.uconn.cse.team13.common.model.JobState;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.MDC;
 
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -281,6 +283,55 @@ class PodEventProcessorTest {
         assertEquals(Optional.of(JobState.DEAD_LETTERED), result);
         assertEquals(JobState.DEAD_LETTERED, repo.jobs.get(jobId).state);
         assertFalse(new QueueDeadLetterPublisher(repo, new ThrowingQueue(), CLOCK).publish(jobId, 1, "x", 20));
+    }
+
+    @Test
+    void handlePropagatesAndRestoresMdcForWatchAndReconcileEvents() {
+        repo.addJob(jobId, JobState.DISPATCHED, 1, 3);
+        List<Map<String, String>> seenMdc = new ArrayList<>();
+        StatusRepository spyRepo = new StatusRepository() {
+            @Override
+            public Optional<JobRecord> findJob(UUID id) {
+                seenMdc.add(MDC.getCopyOfContextMap());
+                return repo.findJob(id);
+            }
+
+            @Override
+            public boolean recordPodEventIfChanged(PodEventRecord event) {
+                return repo.recordPodEventIfChanged(event);
+            }
+
+            @Override
+            public boolean markRunning(UUID id, int attempt, Instant startedAt) {
+                return repo.markRunning(id, attempt, startedAt);
+            }
+
+            @Override
+            public boolean completeAttempt(AttemptOutcome outcome) {
+                return repo.completeAttempt(outcome);
+            }
+
+            @Override
+            public List<ActiveAttempt> findActiveAttempts() {
+                return repo.findActiveAttempts();
+            }
+        };
+        PodEventProcessor mdcProcessor = new PodEventProcessor(
+                spyRepo, RetryPolicy.defaults(), ExitCodePolicy.defaults(), CLOCK);
+
+        MDC.clear();
+        mdcProcessor.handle(Pods.running(jobId, 1), PodEventType.OBSERVED);
+        mdcProcessor.handle(Pods.succeeded(jobId, 1), PodEventType.RECONCILED);
+
+        assertEquals(2, seenMdc.size());
+        assertEquals("handle-pod-event", seenMdc.get(0).get("step"));
+        assertEquals("reconcile-pod", seenMdc.get(1).get("step"));
+        for (Map<String, String> snapshot : seenMdc) {
+            assertEquals("status-tracker", snapshot.get("component"));
+            assertEquals(jobId.toString(), snapshot.get("jobId"));
+            assertEquals("1", snapshot.get("attempt"));
+        }
+        assertNull(MDC.getCopyOfContextMap());
     }
 
     /** A queue whose broker is down. */

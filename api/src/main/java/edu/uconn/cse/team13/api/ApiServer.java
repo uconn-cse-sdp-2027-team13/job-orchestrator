@@ -10,6 +10,7 @@ import edu.uconn.cse.team13.common.api.ErrorResponse;
 import edu.uconn.cse.team13.common.api.HealthResponse;
 import edu.uconn.cse.team13.common.api.SubmitJobRequest;
 import edu.uconn.cse.team13.common.api.SubmitJobResponse;
+import edu.uconn.cse.team13.common.logging.JobLogContext;
 import edu.uconn.cse.team13.common.model.JobState;
 import edu.uconn.cse.team13.common.stats.PipelineStats;
 import org.slf4j.Logger;
@@ -97,7 +98,9 @@ public final class ApiServer implements AutoCloseable {
             int status = "UP".equals(health.status()) ? 200 : 503;
             sendJson(exchange, status, health);
         } catch (Exception ex) {
-            handleUnexpected(exchange, ex);
+            try (var ignored = JobLogContext.open("api", "health-check", null, null)) {
+                handleUnexpected(exchange, ex);
+            }
         }
     }
 
@@ -118,7 +121,9 @@ public final class ApiServer implements AutoCloseable {
             try {
                 snapshot = stats.get();
             } catch (RuntimeException ex) {
-                logger.warn("Could not collect pipeline stats", ex);
+                try (var ignored = JobLogContext.open("api", "collect-stats", null, null)) {
+                    logger.warn("Could not collect pipeline stats", ex);
+                }
                 sendError(exchange, 503, "Pipeline stats unavailable");
                 return;
             }
@@ -133,11 +138,14 @@ public final class ApiServer implements AutoCloseable {
                 }
             }
         } catch (Exception ex) {
-            handleUnexpected(exchange, ex);
+            try (var ignored = JobLogContext.open("api", "collect-stats", null, null)) {
+                handleUnexpected(exchange, ex);
+            }
         }
     }
 
     private void handleJobs(HttpExchange exchange) throws IOException {
+        UUID jobId = null;
         try {
             String path = normalizePath(exchange.getRequestURI().getPath());
             String method = exchange.getRequestMethod().toUpperCase();
@@ -164,7 +172,7 @@ public final class ApiServer implements AutoCloseable {
                     sendError(exchange, 405, "Method not allowed");
                     return;
                 }
-                UUID jobId = parseUuid(segments[0]);
+                jobId = parseUuid(segments[0]);
                 var details = service.getJobStatus(jobId);
                 if (details.isEmpty()) {
                     sendError(exchange, 404, "Job not found: " + jobId);
@@ -179,7 +187,7 @@ public final class ApiServer implements AutoCloseable {
                     sendError(exchange, 405, "Method not allowed");
                     return;
                 }
-                UUID jobId = parseUuid(segments[0]);
+                jobId = parseUuid(segments[0]);
                 switch (segments[1]) {
                     case "attempts" -> {
                         var attempts = service.getJobAttempts(jobId);
@@ -206,7 +214,9 @@ public final class ApiServer implements AutoCloseable {
         } catch (IllegalArgumentException ex) {
             sendError(exchange, 400, ex.getMessage());
         } catch (Exception ex) {
-            handleUnexpected(exchange, ex);
+            try (var ignored = JobLogContext.open("api", "handle-jobs-request", jobId, null)) {
+                handleUnexpected(exchange, ex);
+            }
         }
     }
 
@@ -262,8 +272,10 @@ public final class ApiServer implements AutoCloseable {
     }
 
     private void handleUnexpected(HttpExchange exchange, Exception ex) throws IOException {
-        logger.error("Unhandled exception handling {} {}",
-                exchange.getRequestMethod(), exchange.getRequestURI(), ex);
+        if (!(ex instanceof ApiService.SubmissionLoggedException)) {
+            logger.error("Unhandled exception handling {} {}",
+                    exchange.getRequestMethod(), exchange.getRequestURI(), ex);
+        }
         sendError(exchange, 500, "Internal server error");
     }
 

@@ -1,5 +1,6 @@
 package edu.uconn.cse.team13.statustracker;
 
+import edu.uconn.cse.team13.common.logging.JobLogContext;
 import edu.uconn.cse.team13.common.model.JobMessage;
 import edu.uconn.cse.team13.common.model.JobState;
 import edu.uconn.cse.team13.common.queue.JobQueue;
@@ -162,31 +163,39 @@ public final class RetryJanitor implements AutoCloseable {
     public CycleResult runOnce() {
         Instant now = clock.instant().truncatedTo(ChronoUnit.MILLIS);
         int[] retryCounts = new int[]{0, 0};
-        try {
-            retryCounts = requeueDueRetries(now);
-        } catch (RuntimeException ex) {
-            logger.error("Retry requeue pass failed", ex);
+        try (var ignored = JobLogContext.open("status-tracker", "requeue-retries", null, null)) {
+            try {
+                retryCounts = requeueDueRetries(now);
+            } catch (RuntimeException ex) {
+                logger.error("Retry requeue pass failed", ex);
+            }
         }
 
         int orphansRecovered = 0;
-        try {
-            orphansRecovered = recoverOrphanedJobs(now);
-        } catch (RuntimeException ex) {
-            logger.error("Orphan recovery pass failed", ex);
+        try (var ignored = JobLogContext.open("status-tracker", "recover-orphans", null, null)) {
+            try {
+                orphansRecovered = recoverOrphanedJobs(now);
+            } catch (RuntimeException ex) {
+                logger.error("Orphan recovery pass failed", ex);
+            }
         }
 
         int outboxRecovered = 0;
-        try {
-            outboxRecovered = recoverOutboxSubmissions(now);
-        } catch (RuntimeException ex) {
-            logger.error("Outbox recovery pass failed", ex);
+        try (var ignored = JobLogContext.open("status-tracker", "recover-outbox", null, null)) {
+            try {
+                outboxRecovered = recoverOutboxSubmissions(now);
+            } catch (RuntimeException ex) {
+                logger.error("Outbox recovery pass failed", ex);
+            }
         }
 
         int deadLettersRecovered = 0;
-        try {
-            deadLettersRecovered = recoverDeadLetters(now);
-        } catch (RuntimeException ex) {
-            logger.error("Dead-letter outbox recovery pass failed", ex);
+        try (var ignored = JobLogContext.open("status-tracker", "recover-dead-letters", null, null)) {
+            try {
+                deadLettersRecovered = recoverDeadLetters(now);
+            } catch (RuntimeException ex) {
+                logger.error("Dead-letter outbox recovery pass failed", ex);
+            }
         }
 
         return new CycleResult(
@@ -199,42 +208,49 @@ public final class RetryJanitor implements AutoCloseable {
         int deadLettered = 0;
 
         for (RetryableJob job : due) {
-            RetryPolicy.Decision decision =
-                    retryPolicy.decide(job.attemptCount(), job.maxAttempts(), true);
-            if (decision == RetryPolicy.Decision.DEAD_LETTER) {
-                String reason = DeadLetterPublisher.attemptsExhaustedReason(
-                        job.attemptCount(), retryPolicy.maxAttempts(job.maxAttempts()), job.lastError());
-                if (repository.markDeadLetteredFromRetryWait(
-                        job.jobId(), job.attemptCount(), now, job.lastError(), reason)) {
-                    deadLettered++;
-                    logger.warn("job {} exhausted max attempts ({}); marked DEAD_LETTERED",
-                            job.jobId(), job.attemptCount());
-                    deadLetterPublisher.publish(job.jobId(), job.attemptCount(), reason, null, now);
+            try (var ignored = JobLogContext.open(
+                    "status-tracker", "requeue-retry", job.jobId(), job.attemptCount())) {
+                RetryPolicy.Decision decision =
+                        retryPolicy.decide(job.attemptCount(), job.maxAttempts(), true);
+                if (decision == RetryPolicy.Decision.DEAD_LETTER) {
+                    String reason = DeadLetterPublisher.attemptsExhaustedReason(
+                            job.attemptCount(), retryPolicy.maxAttempts(job.maxAttempts()), job.lastError());
+                    if (repository.markDeadLetteredFromRetryWait(
+                            job.jobId(), job.attemptCount(), now, job.lastError(), reason)) {
+                        deadLettered++;
+                        logger.atWarn()
+                                .addKeyValue("nextState", JobState.DEAD_LETTERED)
+                                .log("Job exhausted max attempts");
+                        deadLetterPublisher.publish(job.jobId(), job.attemptCount(), reason, null, now);
+                    }
+                    continue;
                 }
-                continue;
-            }
 
-            int nextAttempt = job.attemptCount() + 1;
-            if (!repository.requeueRetry(job.jobId(), job.attemptCount(), nextAttempt, now)) {
-                continue;
-            }
+                int nextAttempt = job.attemptCount() + 1;
+                if (!repository.requeueRetry(job.jobId(), job.attemptCount(), nextAttempt, now)) {
+                    continue;
+                }
 
-            requeued++;
-            JobMessage message = new JobMessage(
-                    JobMessage.CURRENT_SCHEMA_VERSION,
-                    job.jobId(),
-                    job.fileName(),
-                    job.filePath(),
-                    now,
-                    nextAttempt);
-            try {
-                String messageId = jobQueue.publishSubmission(message);
-                repository.removeOutboxSubmission(job.jobId(), nextAttempt);
-                logger.info("Requeued job {} for attempt {} (messageId={})",
-                        job.jobId(), nextAttempt, messageId);
-            } catch (RuntimeException ex) {
-                logger.warn("Requeued job {} in MySQL for attempt {}, but Redis publish failed (will retry via outbox): {}",
-                        job.jobId(), nextAttempt, ex.getMessage());
+                requeued++;
+                JobMessage message = new JobMessage(
+                        JobMessage.CURRENT_SCHEMA_VERSION,
+                        job.jobId(),
+                        job.fileName(),
+                        job.filePath(),
+                        now,
+                        nextAttempt);
+                try {
+                    String messageId = jobQueue.publishSubmission(message);
+                    repository.removeOutboxSubmission(job.jobId(), nextAttempt);
+                    logger.atInfo()
+                            .addKeyValue("nextAttempt", nextAttempt)
+                            .addKeyValue("messageId", messageId)
+                            .log("Requeued job");
+                } catch (RuntimeException ex) {
+                    logger.atWarn().setCause(ex)
+                            .addKeyValue("nextAttempt", nextAttempt)
+                            .log("Requeued job in MySQL, but Redis publish failed (will retry via outbox)");
+                }
             }
         }
         return new int[]{requeued, deadLettered};
@@ -258,39 +274,44 @@ public final class RetryJanitor implements AutoCloseable {
             if (presentPods.contains(key(job.jobId(), job.attemptCount()))) {
                 continue;
             }
-            RetryPolicy.Decision decision =
-                    retryPolicy.decide(job.attemptCount(), job.maxAttempts(), true);
-            JobState next = decision == RetryPolicy.Decision.RETRY
-                    ? JobState.RETRY_WAIT
-                    : JobState.DEAD_LETTERED;
-            Instant retryAt = next == JobState.RETRY_WAIT
-                    ? now.plus(retryPolicy.backoff(job.attemptCount()))
-                    : null;
-            String deadLetterReason = next == JobState.DEAD_LETTERED
-                    ? DeadLetterPublisher.attemptsExhaustedReason(job.attemptCount(),
-                            retryPolicy.maxAttempts(job.maxAttempts()),
-                            "OrphanedAttempt: No active Kubernetes pod found after grace period")
-                    : null;
+            try (var ignored = JobLogContext.open(
+                    "status-tracker", "recover-orphan", job.jobId(), job.attemptCount())) {
+                RetryPolicy.Decision decision =
+                        retryPolicy.decide(job.attemptCount(), job.maxAttempts(), true);
+                JobState next = decision == RetryPolicy.Decision.RETRY
+                        ? JobState.RETRY_WAIT
+                        : JobState.DEAD_LETTERED;
+                Instant retryAt = next == JobState.RETRY_WAIT
+                        ? now.plus(retryPolicy.backoff(job.attemptCount()))
+                        : null;
+                String deadLetterReason = next == JobState.DEAD_LETTERED
+                        ? DeadLetterPublisher.attemptsExhaustedReason(job.attemptCount(),
+                                retryPolicy.maxAttempts(job.maxAttempts()),
+                                "OrphanedAttempt: No active Kubernetes pod found after grace period")
+                        : null;
 
-            AttemptOutcome outcome = new AttemptOutcome(
-                    job.jobId(),
-                    job.attemptCount(),
-                    next,
-                    job.k8sJobName(),
-                    null,
-                    job.startedAt(),
-                    now,
-                    null,
-                    "OrphanedAttempt",
-                    "No active Kubernetes pod found after grace period",
-                    retryAt,
-                    deadLetterReason);
-            if (repository.completeOrphanedAttempt(outcome, job.state(), job.observedUpdatedAt())) {
-                recovered++;
-                logger.warn("Recovered orphaned job {} attempt {} ({} -> {})",
-                        job.jobId(), job.attemptCount(), job.state(), next);
-                if (next == JobState.DEAD_LETTERED) {
-                    deadLetterPublisher.publish(job.jobId(), job.attemptCount(), deadLetterReason, null, now);
+                AttemptOutcome outcome = new AttemptOutcome(
+                        job.jobId(),
+                        job.attemptCount(),
+                        next,
+                        job.k8sJobName(),
+                        null,
+                        job.startedAt(),
+                        now,
+                        null,
+                        "OrphanedAttempt",
+                        "No active Kubernetes pod found after grace period",
+                        retryAt,
+                        deadLetterReason);
+                if (repository.completeOrphanedAttempt(outcome, job.state(), job.observedUpdatedAt())) {
+                    recovered++;
+                    logger.atWarn()
+                            .addKeyValue("previousState", job.state())
+                            .addKeyValue("nextState", next)
+                            .log("Recovered orphaned job");
+                    if (next == JobState.DEAD_LETTERED) {
+                        deadLetterPublisher.publish(job.jobId(), job.attemptCount(), deadLetterReason, null, now);
+                    }
                 }
             }
         }
@@ -302,26 +323,30 @@ public final class RetryJanitor implements AutoCloseable {
                 repository.findPendingOutboxSubmissions(now.minus(outboxGracePeriod), batchSize);
         int recovered = 0;
         for (PendingOutboxSubmission entry : pending) {
-            if (entry.jobState() != JobState.QUEUED) {
-                repository.removeOutboxSubmission(entry.jobId(), entry.attempt());
-                continue;
-            }
-            JobMessage message = new JobMessage(
-                    entry.schemaVersion(),
-                    entry.jobId(),
-                    entry.fileName(),
-                    entry.filePath(),
-                    entry.submittedAt(),
-                    entry.attempt());
-            try {
-                String messageId = jobQueue.publishSubmission(message);
-                repository.removeOutboxSubmission(entry.jobId(), entry.attempt());
-                recovered++;
-                logger.info("Recovered outbox submission for job {} attempt {} (messageId={})",
-                        entry.jobId(), entry.attempt(), messageId);
-            } catch (RuntimeException ex) {
-                logger.warn("Outbox recovery failed for job {} attempt {}: {}",
-                        entry.jobId(), entry.attempt(), ex.getMessage());
+            try (var ignored = JobLogContext.open(
+                    "status-tracker", "recover-outbox", entry.jobId(), entry.attempt())) {
+                if (entry.jobState() != JobState.QUEUED) {
+                    repository.removeOutboxSubmission(entry.jobId(), entry.attempt());
+                    continue;
+                }
+                JobMessage message = new JobMessage(
+                        entry.schemaVersion(),
+                        entry.jobId(),
+                        entry.fileName(),
+                        entry.filePath(),
+                        entry.submittedAt(),
+                        entry.attempt());
+                try {
+                    String messageId = jobQueue.publishSubmission(message);
+                    repository.removeOutboxSubmission(entry.jobId(), entry.attempt());
+                    recovered++;
+                    logger.atInfo()
+                            .addKeyValue("messageId", messageId)
+                            .log("Recovered outbox submission");
+                } catch (RuntimeException ex) {
+                    logger.atWarn().setCause(ex)
+                            .log("Outbox recovery failed");
+                }
             }
         }
         return recovered;
@@ -337,10 +362,13 @@ public final class RetryJanitor implements AutoCloseable {
                 repository.findPendingDeadLetters(now.minus(outboxGracePeriod), batchSize);
         int recovered = 0;
         for (PendingDeadLetter entry : pending) {
-            if (deadLetterPublisher.publish(
-                    entry.jobId(), entry.attempt(), entry.reason(), entry.exitCode(), entry.deadLetteredAt())) {
-                recovered++;
-                logger.info("Recovered dead-letter record for job {} attempt {}", entry.jobId(), entry.attempt());
+            try (var ignored = JobLogContext.open(
+                    "status-tracker", "recover-dead-letter", entry.jobId(), entry.attempt())) {
+                if (deadLetterPublisher.publish(
+                        entry.jobId(), entry.attempt(), entry.reason(), entry.exitCode(), entry.deadLetteredAt())) {
+                    recovered++;
+                    logger.info("Recovered dead-letter record");
+                }
             }
         }
         return recovered;

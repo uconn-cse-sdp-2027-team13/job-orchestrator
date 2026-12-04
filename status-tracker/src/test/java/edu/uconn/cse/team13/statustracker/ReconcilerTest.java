@@ -3,14 +3,19 @@ package edu.uconn.cse.team13.statustracker;
 import edu.uconn.cse.team13.common.model.JobState;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.MDC;
 
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ReconcilerTest {
@@ -91,6 +96,56 @@ class ReconcilerTest {
         source.pods = List.of(Pods.succeeded(job, 1));
 
         assertTrue(reconciler.reconcile().activeWithoutPod().isEmpty());
+    }
+
+    @Test
+    void reconcileSetsMdcAroundPodReplayAndClearsAfterward() {
+        UUID job = UUID.randomUUID();
+        repo.addJob(job, JobState.RUNNING, 2, 3);
+        source.pods = List.of(Pods.succeeded(job, 2));
+
+        List<Map<String, String>> mdcSnapshots = new ArrayList<>();
+        StatusRepository spyRepo = new StatusRepository() {
+            @Override
+            public Optional<JobRecord> findJob(UUID jobId) {
+                mdcSnapshots.add(MDC.getCopyOfContextMap());
+                return repo.findJob(jobId);
+            }
+
+            @Override
+            public boolean recordPodEventIfChanged(PodEventRecord event) {
+                return repo.recordPodEventIfChanged(event);
+            }
+
+            @Override
+            public boolean completeAttempt(AttemptOutcome outcome) {
+                return repo.completeAttempt(outcome);
+            }
+
+            @Override
+            public boolean markRunning(UUID jobId, int attempt, Instant startedAt) {
+                return repo.markRunning(jobId, attempt, startedAt);
+            }
+
+            @Override
+            public List<ActiveAttempt> findActiveAttempts() {
+                return repo.findActiveAttempts();
+            }
+        };
+        PodEventProcessor processor = new PodEventProcessor(
+                spyRepo, RetryPolicy.defaults(), ExitCodePolicy.defaults(),
+                Clock.fixed(Instant.parse("2026-11-08T13:00:00Z"), ZoneOffset.UTC));
+        Reconciler spyReconciler = new Reconciler(source, processor, spyRepo);
+
+        MDC.clear();
+        spyReconciler.reconcile();
+
+        assertEquals(1, mdcSnapshots.size());
+        assertEquals("status-tracker", mdcSnapshots.get(0).get("component"));
+        assertEquals("reconcile-pod", mdcSnapshots.get(0).get("step"));
+        assertEquals(job.toString(), mdcSnapshots.get(0).get("jobId"));
+        assertEquals("2", mdcSnapshots.get(0).get("attempt"));
+        assertNull(MDC.getCopyOfContextMap());
     }
 
     /** Fixed listing; watch is not used by the reconciler. */

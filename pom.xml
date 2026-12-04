@@ -22,7 +22,9 @@
 
         <!-- Common dependency versions -->
         <junit.jupiter.version>5.10.2</junit.jupiter.version>
-        <slf4j.version>2.0.12</slf4j.version>
+        <slf4j.version>2.0.17</slf4j.version>
+        <logback.version>1.5.38</logback.version>
+        <logstash.logback.encoder.version>8.1</logstash.logback.encoder.version>
         <lettuce.version>6.5.1.RELEASE</lettuce.version>
         <hikaricp.version>5.1.0</hikaricp.version>
         <mysql.version>8.4.0</mysql.version>
@@ -81,10 +83,20 @@
                 <version>${slf4j.version}</version>
             </dependency>
 
-            <!-- Runtime logging binding for runnable services -->
+            <!-- Shared JSON logging backend -->
+            <dependency>
+                <groupId>ch.qos.logback</groupId>
+                <artifactId>logback-classic</artifactId>
+                <version>${logback.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>net.logstash.logback</groupId>
+                <artifactId>logstash-logback-encoder</artifactId>
+                <version>${logstash.logback.encoder.version}</version>
+            </dependency>
             <dependency>
                 <groupId>org.slf4j</groupId>
-                <artifactId>slf4j-simple</artifactId>
+                <artifactId>jul-to-slf4j</artifactId>
                 <version>${slf4j.version}</version>
             </dependency>
 
@@ -135,14 +147,11 @@
 
             <!-- JSON serialization -->
             <dependency>
-                <groupId>com.fasterxml.jackson.core</groupId>
-                <artifactId>jackson-databind</artifactId>
+                <groupId>com.fasterxml.jackson</groupId>
+                <artifactId>jackson-bom</artifactId>
                 <version>${jackson.version}</version>
-            </dependency>
-            <dependency>
-                <groupId>com.fasterxml.jackson.datatype</groupId>
-                <artifactId>jackson-datatype-jsr310</artifactId>
-                <version>${jackson.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
             </dependency>
 
             <!-- JUnit 5 BOM for testing -->

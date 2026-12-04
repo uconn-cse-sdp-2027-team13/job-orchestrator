@@ -23,11 +23,17 @@ import edu.uconn.cse.team13.producer.generator.CsvDataGenerator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -51,6 +57,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -399,6 +406,58 @@ class ApiServerIntegrationTest {
         assertTrue(mapper.readValue(distantPage.body(), JobListResponse.class).jobs().isEmpty());
 
         assertEquals(400, get("/api/v1/jobs?state=BOGUS").statusCode());
+    }
+
+    @Test
+    void trailingSlashPathReturns400WithoutErrorLogAndDbSubmitFailureLogsOnceWithJobId() throws Exception {
+        String badPathLogs = captureStdoutAppender(() -> {
+            try {
+                assertEquals(400, postJson("/api/v1/jobs", "{\"filePath\":\"folder/\"}").statusCode());
+            } catch (Exception ex) {
+                throw new AssertionError(ex);
+            }
+        });
+        assertFalse(badPathLogs.contains("\"level\":\"ERROR\""),
+                "Client 400 error should not log an ERROR stack trace: " + badPathLogs);
+
+        storage.objects.put("uploads/fail.csv", new byte[0]);
+        dataSource.close();
+        String dbFailureLogs = captureStdoutAppender(() -> {
+            try {
+                assertEquals(500, postJson("/api/v1/jobs", "{\"filePath\":\"uploads/fail.csv\"}").statusCode());
+            } catch (Exception ex) {
+                throw new AssertionError(ex);
+            }
+        });
+        List<String> errorLines = dbFailureLogs.lines()
+                .filter(line -> line.contains("\"level\":\"ERROR\""))
+                .toList();
+        assertEquals(1, errorLines.size(), "Expected a single ERROR log without double-logging: " + dbFailureLogs);
+        var errorJson = mapper.readTree(errorLines.get(0));
+        assertEquals("api", errorJson.path("component").asText());
+        assertEquals("save-submission", errorJson.path("step").asText());
+        assertFalse(errorJson.path("jobId").asText().isBlank());
+        assertEquals(1, errorJson.path("attempt").asInt());
+        assertNull(MDC.getCopyOfContextMap());
+    }
+
+    private static String captureStdoutAppender(Runnable action) throws Exception {
+        Object context = LoggerFactory.getILoggerFactory();
+        Object rootLogger = context.getClass()
+                .getMethod("getLogger", String.class)
+                .invoke(context, Logger.ROOT_LOGGER_NAME);
+        Object appender = rootLogger.getClass()
+                .getMethod("getAppender", String.class)
+                .invoke(rootLogger, "STDOUT");
+        ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+        var setOutputStream = appender.getClass().getMethod("setOutputStream", OutputStream.class);
+        setOutputStream.invoke(appender, buffer);
+        try {
+            action.run();
+        } finally {
+            setOutputStream.invoke(appender, System.out);
+        }
+        return buffer.toString(StandardCharsets.UTF_8);
     }
 
     @Test

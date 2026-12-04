@@ -1,0 +1,30 @@
+<configuration>
+    <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+        <target>System.out</target>
+        <encoder class="net.logstash.logback.encoder.LogstashEncoder">
+            <fieldNames>
+                <timestamp>timestamp</timestamp>
+                <logger>logger</logger>
+                <version>[ignore]</version>
+                <levelValue>[ignore]</levelValue>
+            </fieldNames>
+            <timeZone>UTC</timeZone>
+            <lineSeparator>UNIX</lineSeparator>
+            <includeMdcKeyName>jobId</includeMdcKeyName>
+            <includeMdcKeyName>attempt</includeMdcKeyName>
+            <includeMdcKeyName>component</includeMdcKeyName>
+            <includeMdcKeyName>step</includeMdcKeyName>
+            <mdcEntryWriter class="net.logstash.logback.composite.loggingevent.mdc.LongMdcEntryWriter"/>
+            <provider class="net.logstash.logback.composite.loggingevent.ThrowableClassNameJsonProvider">
+                <fieldName>errorType</fieldName>
+            </provider>
+            <provider class="net.logstash.logback.composite.loggingevent.ThrowableMessageJsonProvider">
+                <fieldName>errorMessage</fieldName>
+            </provider>
+        </encoder>
+    </appender>
+
+    <root level="INFO">
+        <appender-ref ref="STDOUT"/>
+    </root>
+</configuration>

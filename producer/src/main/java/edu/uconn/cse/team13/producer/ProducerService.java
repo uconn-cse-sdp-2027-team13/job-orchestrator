@@ -1,5 +1,6 @@
 package edu.uconn.cse.team13.producer;
 
+import edu.uconn.cse.team13.common.logging.JobLogContext;
 import edu.uconn.cse.team13.common.model.JobMessage;
 import edu.uconn.cse.team13.common.model.JobState;
 import edu.uconn.cse.team13.common.queue.JobQueue;
@@ -98,46 +99,36 @@ public class ProducerService {
         if (fileName.isBlank()) {
             throw new IllegalArgumentException("fileName must not be blank");
         }
-        if (queue == null || repository == null || storage == null) {
-            throw new IllegalStateException("ProducerService requires configured queue, repository, and storage");
-        }
-
         // The object key is relative (no host directory), so a pod can fetch the file from storage.
         String filePath = fileName;
 
-        try {
-            logger.info("Generating synthetic CSV with {} records and uploading it as {}", recordCount, filePath);
-            uploadSyntheticCsv(filePath, recordCount);
-        } catch (IOException ex) {
-            logger.error("Failed to generate or upload synthetic CSV for jobId={}", jobId, ex);
-            throw new IllegalStateException("Failed to generate or upload CSV for jobId=" + jobId, ex);
+        int attempt = 1;
+        try (var context = JobLogContext.open("producer", "generate-and-upload", jobId, attempt)) {
+            try {
+                if (queue == null || repository == null || storage == null) {
+                    throw new IllegalStateException("ProducerService requires configured queue, repository, and storage");
+                }
+                logger.info("Generating synthetic CSV with {} records and uploading it as {}", recordCount, filePath);
+                uploadSyntheticCsv(filePath, recordCount);
+
+                context.step("create-job");
+                logger.info("Recording initial QUEUED state in repository");
+                repository.createJob(jobId, fileName, filePath);
+
+                context.step("publish-job");
+                JobMessage message = new JobMessage(
+                        JobMessage.CURRENT_SCHEMA_VERSION, jobId, fileName, filePath, Instant.now(clock), attempt);
+                String messageId = queue.publish(message);
+                logger.info("Published JobMessage to queue with messageId={} for jobId={}", messageId, jobId);
+                return message;
+            } catch (IOException ex) {
+                logger.error("Failed to generate or upload synthetic CSV", ex);
+                throw new IllegalStateException("Failed to generate or upload CSV for jobId=" + jobId, ex);
+            } catch (RuntimeException ex) {
+                logger.error("Failed to produce synthetic job", ex);
+                throw ex;
+            }
         }
-
-        try {
-            logger.info("Recording initial QUEUED state in repository for jobId={}", jobId);
-            repository.createJob(jobId, fileName, filePath);
-        } catch (RuntimeException ex) {
-            logger.error("Failed to persist QUEUED state for jobId={}", jobId, ex);
-            throw ex;
-        }
-
-        JobMessage message = new JobMessage(
-                JobMessage.CURRENT_SCHEMA_VERSION,
-                jobId,
-                fileName,
-                filePath,
-                Instant.now(clock),
-                1);
-
-        try {
-            String messageId = queue.publish(message);
-            logger.info("Published JobMessage to queue with messageId={} for jobId={}", messageId, jobId);
-        } catch (RuntimeException ex) {
-            logger.error("Failed to publish JobMessage to queue for jobId={}", jobId, ex);
-            throw ex;
-        }
-
-        return message;
     }
 
     /**
@@ -177,8 +168,8 @@ public class ProducerService {
                 () -> {
                     try {
                         produceAndPublishSyntheticJob(recordCount);
-                    } catch (Exception ex) {
-                        logger.error("Scheduled synthetic job generation failed", ex);
+                    } catch (RuntimeException ex) {
+                        // The job was logged with its context. Keep the recurring task running.
                     }
                 },
                 initialDelay,
