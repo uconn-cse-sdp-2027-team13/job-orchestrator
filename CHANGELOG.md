@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Pipeline telemetry endpoints `GET /api/v1/stats` and `GET /metrics`, exposing JSON snapshots and Prometheus-formatted gauges for job lifecycle counts, active concurrency slot usage, configured capacity, and available dispatch slots.
+- Shared telemetry collector (`StatsService`, `PipelineStats`) in `common.stats` with MySQL state aggregation through `JobRepository.countJobsByState`, Redis dispatch-group lag and pending counts, combined message backlog, retained stream length, and configurable dead-letter stream depth.
+- Status tracker CLI stats mode (`--stats`) for one-shot snapshots and periodic output through `--stats --interval <seconds>`, reporting job states, concurrency, and Redis queue counts.
+- Unit and integration tests covering state aggregation, concurrency reporting, Redis delivery and acknowledgement behavior, HTTP stats and metrics responses, backend failures, and CLI argument validation.
+
 - Embedded HTTP API service (`ApiApplication`, `ApiConfig`, `ApiServer`, `ApiService`) in `api` packaged as a shaded executable JAR (`api.jar`), exposing `POST /api/v1/jobs` (existing `filePath` or synthetic `recordCount`), `GET /api/v1/jobs/{jobId}`, `GET /api/v1/jobs/{jobId}/attempts`, `GET /api/v1/jobs/{jobId}/events`, `GET /api/v1/jobs` (state filter and pagination), and `GET /health` / `GET /api/v1/health` ([#22](https://github.com/uconn-cse-sdp-2027-team13/job-orchestrator/issues/22)).
 - JSON request/response DTOs in `common.api` along with MySQL query/health methods (`findJobDetails`, `findAttempts`, `findEvents`, `listJobs`, `isHealthy`) on `JobRepository` / `MysqlJobRepository` and `isHealthy()` on `JobQueue` / `RedisJobQueue` ([#22](https://github.com/uconn-cse-sdp-2027-team13/job-orchestrator/issues/22)).
 - Unit and integration tests (`ApiConfigTest`, `ApiServerIntegrationTest`) covering configuration parsing, job submission, lifecycle queries, state-filtered pagination, and MySQL/Redis health checks ([#22](https://github.com/uconn-cse-sdp-2027-team13/job-orchestrator/issues/22)).
@@ -45,6 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Centralized GitHub Actions CI verification workflow calling reusable pipeline from org `.github` ([#3](https://github.com/uconn-cse-sdp-2027-team13/job-orchestrator/issues/3)).
 
 ### Changed
+
+- Consumer and telemetry concurrency configuration share `MAX_CONCURRENT_JOBS` parsing, the `MAX_ACTIVE_JOBS` alias, default capacity, and positive-limit validation through `RepositoryJobCapacity.configuredLimit`.
 
 - Producer uploads generated CSV files through `StorageClient` and publishes the relative object key (for example `payments_<jobId>.csv`) in `JobMessage.filePath` and the `job` table instead of a host path. `DATA_DIR` is no longer read by the producer ([#18](https://github.com/uconn-cse-sdp-2027-team13/job-orchestrator/issues/18)).
 - Workload pods no longer require a `/data` `hostPath` volume. `dataHostPath` is optional in `KubernetesJobConfig` and `ConsumerConfig`, and a volume is mounted only when `DATA_HOST_PATH` is set ([#18](https://github.com/uconn-cse-sdp-2027-team13/job-orchestrator/issues/18)).

@@ -16,6 +16,15 @@ public final class StatusTrackerApplication {
     }
 
     public static void main(String[] args) throws InterruptedException {
+        if (args.length > 0) {
+            try {
+                StatsCommand.run(args, System.getenv(), System.out, System.err);
+            } catch (IllegalArgumentException ex) {
+                System.err.println(ex.getMessage());
+                System.exit(2);
+            }
+            return;
+        }
         StatusTrackerConfig config = StatusTrackerConfig.fromEnv(System.getenv());
 
         DataSource dataSource = DataSourceFactory.create(config.jdbcUrl(), config.dbUser(), config.dbPassword());

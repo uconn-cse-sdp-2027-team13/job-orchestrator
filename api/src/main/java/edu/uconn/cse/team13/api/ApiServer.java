@@ -11,6 +11,7 @@ import edu.uconn.cse.team13.common.api.HealthResponse;
 import edu.uconn.cse.team13.common.api.SubmitJobRequest;
 import edu.uconn.cse.team13.common.api.SubmitJobResponse;
 import edu.uconn.cse.team13.common.model.JobState;
+import edu.uconn.cse.team13.common.stats.PipelineStats;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -28,6 +29,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Supplier;
 
 /**
  * Lightweight embedded HTTP server exposing the job orchestration REST API.
@@ -44,9 +46,11 @@ public final class ApiServer implements AutoCloseable {
     private final ObjectMapper objectMapper;
     private final HttpServer server;
     private final ExecutorService executor;
+    private final Supplier<PipelineStats> stats;
 
-    public ApiServer(ApiService service, String host, int port) throws IOException {
+    public ApiServer(ApiService service, String host, int port, Supplier<PipelineStats> stats) throws IOException {
         this.service = Objects.requireNonNull(service, "service must not be null");
+        this.stats = Objects.requireNonNull(stats, "stats must not be null");
         this.objectMapper = new ObjectMapper()
                 .registerModule(new JavaTimeModule())
                 .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
@@ -59,6 +63,8 @@ public final class ApiServer implements AutoCloseable {
         this.server.createContext("/health", this::handleHealth);
         this.server.createContext("/api/v1/health", this::handleHealth);
         this.server.createContext("/api/v1/jobs", this::handleJobs);
+        this.server.createContext("/api/v1/stats", this::handleStats);
+        this.server.createContext("/metrics", this::handleStats);
         this.server.createContext("/", this::handleNotFound);
     }
 
@@ -90,6 +96,42 @@ public final class ApiServer implements AutoCloseable {
             HealthResponse health = service.checkHealth();
             int status = "UP".equals(health.status()) ? 200 : 503;
             sendJson(exchange, status, health);
+        } catch (Exception ex) {
+            handleUnexpected(exchange, ex);
+        }
+    }
+
+    private void handleStats(HttpExchange exchange) throws IOException {
+        try {
+            String path = normalizePath(exchange.getRequestURI().getPath());
+            if (!"/api/v1/stats".equals(path) && !"/metrics".equals(path)) {
+                sendError(exchange, 404, "Not found");
+                return;
+            }
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                exchange.getResponseHeaders().set("Allow", "GET");
+                sendError(exchange, 405, "Method not allowed");
+                return;
+            }
+            exchange.getResponseHeaders().set("Cache-Control", "no-store");
+            PipelineStats snapshot;
+            try {
+                snapshot = stats.get();
+            } catch (RuntimeException ex) {
+                logger.warn("Could not collect pipeline stats", ex);
+                sendError(exchange, 503, "Pipeline stats unavailable");
+                return;
+            }
+            if ("/api/v1/stats".equals(path)) {
+                sendJson(exchange, 200, snapshot);
+            } else {
+                byte[] body = snapshot.toPrometheus().getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+                exchange.sendResponseHeaders(200, body.length);
+                try (OutputStream output = exchange.getResponseBody()) {
+                    output.write(body);
+                }
+            }
         } catch (Exception ex) {
             handleUnexpected(exchange, ex);
         }

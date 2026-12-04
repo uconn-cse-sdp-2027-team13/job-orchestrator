@@ -219,7 +219,9 @@ class RetryJanitorTest {
         setRetryAt(retryJobId, T0);
         insertOutbox(apiJobId, T0, 1);
 
-        // First cycle: Redis fails on requeue of retryJobId, and apiJobId outbox isn't past 10s grace yet
+        // First cycle: Redis fails on requeue of retryJobId, and apiJobId outbox isn't past 10s grace yet.
+        // Advance 1s so retryJobId's outbox row gets a strictly later submitted_at than apiJobId (T0).
+        clock.advance(Duration.ofSeconds(1));
         jobQueue.failNextPublish = true;
         CycleResult first = janitor.runOnce();
         assertEquals(1, first.requeued());

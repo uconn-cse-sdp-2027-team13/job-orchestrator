@@ -8,6 +8,7 @@ import edu.uconn.cse.team13.common.model.JobMessage;
 import edu.uconn.cse.team13.common.model.JobState;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -56,6 +57,11 @@ public interface JobRepository {
      * Stand-in for active pods until a cluster client exists.
      */
     int countActiveJobs();
+
+    /** Current lifecycle counts, including zero for states with no jobs. */
+    default Map<JobState, Long> countJobsByState() {
+        throw new UnsupportedOperationException();
+    }
 
     /**
      * Returns the current state of a job, or empty if no row exists for the given {@code jobId}.
