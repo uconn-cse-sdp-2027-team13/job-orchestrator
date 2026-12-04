@@ -34,10 +34,11 @@ public final class StatusTrackerApplication {
         StatusTrackerConfig config = StatusTrackerConfig.fromEnv(System.getenv());
 
         DataSource dataSource = DataSourceFactory.create(config.jdbcUrl(), config.dbUser(), config.dbPassword());
-        StatusRepository repository = new JdbcStatusRepository(dataSource);
+        var repository = new JdbcStatusRepository(dataSource);
 
         KubernetesClient client = new KubernetesClientBuilder().build();
-        PodSource podSource = new Fabric8PodSource(client, config.namespace(), config.workloadContainer());
+        var podSource = new Fabric8PodSource(client, config.namespace(), config.workloadContainer());
+        var resourceSampler = new PodResourceSampler(podSource, repository);
 
         Clock clock = Clock.systemUTC();
         RedisJobQueue jobQueue = new RedisJobQueue(new RedisJobQueueConfig(
@@ -71,6 +72,7 @@ public final class StatusTrackerApplication {
 
         // Design doc 8.5: close the watch cleanly; startup reconciliation covers anything missed.
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            resourceSampler.close();
             janitor.close();
             service.close();
             jobQueue.close();
@@ -85,6 +87,7 @@ public final class StatusTrackerApplication {
 
         janitor.start(config.janitorInterval());
         service.start();
+        resourceSampler.start(config.resourceSampleInterval());
         service.awaitTermination();
     }
 }

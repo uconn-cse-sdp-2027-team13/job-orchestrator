@@ -40,6 +40,7 @@ class ConsumerConfigTest {
         assertEquals("app", config.workloadEnvironment().get("DB_USER"));
         assertEquals("secret", config.workloadEnvironment().get("DB_PASSWORD"));
         assertFalse(config.workloadEnvironment().containsKey("S3_ENDPOINT"));
+        assertFalse(config.workloadEnvironment().containsKey("JAVA_TOOL_OPTIONS"));
     }
 
     @Test
@@ -98,7 +99,8 @@ class ConsumerConfigTest {
                 Map.entry("WORKLOAD_IMAGE", "custom-worker:v2"),
                 Map.entry("DATA_HOST_PATH", "/tmp/cluster-data"),
                 Map.entry("WORKLOAD_JDBC_URL", "jdbc:mysql://mysql.workloads:3306/prod"),
-                Map.entry("BATCH_SIZE", "3000"));
+                Map.entry("BATCH_SIZE", "3000"),
+                Map.entry("WORKLOAD_JAVA_TOOL_OPTIONS", " -Xms96m -Xmx96m "));
 
         ConsumerConfig config = ConsumerConfig.fromEnv(env);
 
@@ -117,6 +119,7 @@ class ConsumerConfigTest {
         assertEquals("admin", config.workloadEnvironment().get("DB_USER"));
         assertEquals("prod-pass", config.workloadEnvironment().get("DB_PASSWORD"));
         assertEquals("3000", config.workloadEnvironment().get("BATCH_SIZE"));
+        assertEquals("-Xms96m -Xmx96m", config.workloadEnvironment().get("JAVA_TOOL_OPTIONS"));
     }
 
     @Test

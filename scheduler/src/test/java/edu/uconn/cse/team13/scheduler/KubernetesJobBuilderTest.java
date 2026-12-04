@@ -89,6 +89,22 @@ class KubernetesJobBuilderTest {
     }
 
     @Test
+    void usesResourceQuantitiesFromConsumerEnvironment() {
+        var config = new KubernetesJobConfig("default", "worker:v1", null, Map.of(), Map.of(
+                "WORKLOAD_CPU_REQUEST", " 250m ",
+                "WORKLOAD_CPU_LIMIT", "750m",
+                "WORKLOAD_MEMORY_REQUEST", "192Mi",
+                "WORKLOAD_MEMORY_LIMIT", "384Mi"));
+        var resources = new KubernetesJobBuilder(config).build(message(1))
+                .getSpec().getTemplate().getSpec().getContainers().get(0).getResources();
+
+        assertEquals(Map.of("cpu", new Quantity("250m"), "memory", new Quantity("192Mi")), resources.getRequests());
+        assertEquals(Map.of("cpu", new Quantity("750m"), "memory", new Quantity("384Mi")), resources.getLimits());
+        assertThrows(IllegalArgumentException.class, () -> new KubernetesJobConfig(
+                "default", "worker:v1", null, Map.of(), Map.of("WORKLOAD_CPU_LIMIT", "50m")));
+    }
+
+    @Test
     void givesEachAttemptAStableDistinctName() {
         var builder = new KubernetesJobBuilder(config());
 

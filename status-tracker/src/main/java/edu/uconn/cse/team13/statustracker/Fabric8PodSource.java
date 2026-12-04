@@ -5,6 +5,8 @@ import io.fabric8.kubernetes.api.model.ContainerStateTerminated;
 import io.fabric8.kubernetes.api.model.ContainerStatus;
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.PodList;
+import io.fabric8.kubernetes.api.model.Quantity;
+import io.fabric8.kubernetes.api.model.metrics.v1beta1.PodMetrics;
 import io.fabric8.kubernetes.client.KubernetesClient;
 import io.fabric8.kubernetes.client.Watch;
 import io.fabric8.kubernetes.client.Watcher;
@@ -15,6 +17,7 @@ import org.slf4j.LoggerFactory;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -54,6 +57,60 @@ public final class Fabric8PodSource implements PodSource {
         }
         String resourceVersion = list.getMetadata() != null ? list.getMetadata().getResourceVersion() : null;
         return new PodListing(pods, resourceVersion);
+    }
+
+    List<PodResourceSample> sampleRunningPods() {
+        Map<String, PodSnapshot> running = new HashMap<>();
+        for (PodSnapshot pod : listPods().pods()) {
+            if (pod.hasJobIdentity() && pod.phase() == PodPhase.RUNNING
+                    && pod.startedAt() != null && pod.exitCode() == null) {
+                running.put(pod.podName(), pod);
+            }
+        }
+        if (running.isEmpty()) {
+            return List.of();
+        }
+
+        List<PodResourceSample> samples = new ArrayList<>();
+        for (PodMetrics metrics : client.top().pods().inNamespace(namespace).metrics().getItems()) {
+            PodSnapshot pod = running.get(metrics.getMetadata().getName());
+            if (pod != null) {
+                PodResourceSample sample = toResourceSample(pod, metrics, workloadContainer);
+                if (sample != null) {
+                    samples.add(sample);
+                }
+            }
+        }
+        return samples;
+    }
+
+    static PodResourceSample toResourceSample(PodSnapshot pod, PodMetrics metrics, String workloadContainer) {
+        Instant sampledAt = parseInstant(metrics.getTimestamp());
+        if (sampledAt == null || sampledAt.isBefore(pod.startedAt())) {
+            return null;
+        }
+        for (var container : metrics.getContainers()) {
+            if (!workloadContainer.equals(container.getName())) {
+                continue;
+            }
+            Quantity cpu = container.getUsage().get("cpu");
+            Quantity memory = container.getUsage().get("memory");
+            if (cpu == null || memory == null) {
+                return null;
+            }
+            try {
+                long cpuNanocores = cpu.getNumericalAmount().movePointRight(9).longValueExact();
+                long memoryBytes = memory.getNumericalAmount().longValueExact();
+                if (cpuNanocores >= 0 && memoryBytes > 0) {
+                    return new PodResourceSample(
+                            pod.jobId(), pod.attempt(), pod.podName(), sampledAt, cpuNanocores, memoryBytes);
+                }
+            } catch (IllegalArgumentException | ArithmeticException ex) {
+                logger.warn("Invalid resource metrics for pod {}", pod.podName(), ex);
+            }
+            return null;
+        }
+        return null;
     }
 
     @Override
@@ -120,7 +177,16 @@ public final class Fabric8PodSource implements PodSource {
             startedAt = parseInstant(terminated.getStartedAt());
             finishedAt = parseInstant(terminated.getFinishedAt());
         }
-        if (startedAt == null && pod.getStatus() != null) {
+        if (startedAt == null && phase == PodPhase.RUNNING && pod.getStatus().getContainerStatuses() != null) {
+            for (ContainerStatus status : pod.getStatus().getContainerStatuses()) {
+                ContainerState state = status.getState();
+                if (workloadContainer.equals(status.getName()) && state != null && state.getRunning() != null) {
+                    startedAt = parseInstant(state.getRunning().getStartedAt());
+                    break;
+                }
+            }
+        }
+        if (startedAt == null && phase == PodPhase.RUNNING) {
             startedAt = parseInstant(pod.getStatus().getStartTime());
         }
 

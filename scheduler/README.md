@@ -52,6 +52,19 @@ The four-argument configuration defaults to CPU request/limit `100m/1`, memory
 request/limit `128Mi/512Mi`, a 3600-second deadline, and a 3600-second cleanup TTL.
 The full constructor accepts resource maps, deadline, and TTL overrides.
 
+Set these environment variables on the consumer to configure the workload container.
+Values use Kubernetes resource quantities.
+
+| Variable | Default |
+| --- | --- |
+| `WORKLOAD_CPU_REQUEST` | `100m` |
+| `WORKLOAD_CPU_LIMIT` | `1` |
+| `WORKLOAD_MEMORY_REQUEST` | `128Mi` |
+| `WORKLOAD_MEMORY_LIMIT` | `512Mi` |
+
+The consumer passes `WORKLOAD_JAVA_TOOL_OPTIONS` to the workload as `JAVA_TOOL_OPTIONS`
+when set, for example to hold the JVM heap size constant during an M4 comparison.
+
 Pods read their input from object storage (RustFS locally, S3 later), so they need
 no directory on the Kubernetes node. `FILE_PATH` is the object key the producer
 stored, passed through unchanged, and the `S3_*` variables in the workload
