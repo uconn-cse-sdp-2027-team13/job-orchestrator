@@ -596,7 +596,7 @@ public final class JdbcStatusRepository implements StatusRepository {
             } else {
                 ps.setInt(4, exitCode);
             }
-            setInstant(ps, 5, deadLetteredAt);
+            setInstant(ps, 5, deadLetteredAt != null ? deadLetteredAt : Instant.now());
             ps.executeUpdate();
         }
     }

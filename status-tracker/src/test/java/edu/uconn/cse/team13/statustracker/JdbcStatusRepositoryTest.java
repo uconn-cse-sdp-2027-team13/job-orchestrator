@@ -370,6 +370,18 @@ class JdbcStatusRepositoryTest {
         assertEquals("OOMKilled", readString("last_error"));
     }
 
+    @Test
+    void deadLetteredCompletionDefaultsNullEndedAtForOutboxNotNullConstraint() throws SQLException {
+        insertJob(jobId, JobState.RUNNING, 1, 3);
+
+        assertTrue(repository.completeAttempt(new AttemptOutcome(
+                jobId, 1, JobState.DEAD_LETTERED, "pod-a", null, T0, null, 20, "Error", "Error", null)));
+
+        var pending = repository.findPendingDeadLetters(Instant.now().plusSeconds(5), 10);
+        assertEquals(1, pending.size());
+        assertNotNull(pending.get(0).deadLetteredAt());
+    }
+
     private PodEventRecord event(PodEventType type, PodPhase phase) {
         return new PodEventRecord(jobId, "pod-a", type, phase, null, T0);
     }

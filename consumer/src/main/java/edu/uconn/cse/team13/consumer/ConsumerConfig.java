@@ -1,5 +1,6 @@
 package edu.uconn.cse.team13.consumer;
 
+import edu.uconn.cse.team13.common.capacity.RepositoryJobCapacity;
 import edu.uconn.cse.team13.common.queue.RedisJobQueueConfig;
 import edu.uconn.cse.team13.common.storage.S3StorageConfig;
 
@@ -43,7 +44,6 @@ public record ConsumerConfig(
     public static final String DEFAULT_DEAD_LETTER_STREAM_KEY = RedisJobQueueConfig.DEFAULT_DEAD_LETTER_STREAM_KEY;
     public static final String DEFAULT_CONSUMER_GROUP = "orchestrator-consumers";
     public static final String DEFAULT_CONSUMER_NAME = "consumer-1";
-    public static final int DEFAULT_MAX_CONCURRENT_JOBS = 2;
     public static final Duration DEFAULT_READ_BLOCK_TIMEOUT = Duration.ofSeconds(2);
     public static final Duration DEFAULT_CAPACITY_POLL_INTERVAL = Duration.ofSeconds(1);
     public static final String DEFAULT_K8S_NAMESPACE = "default";
@@ -93,8 +93,7 @@ public record ConsumerConfig(
         String consumerName = env.getOrDefault("REDIS_CONSUMER_NAME",
                 env.getOrDefault("HOSTNAME", DEFAULT_CONSUMER_NAME));
 
-        int maxConcurrentJobs = intValue(env, "MAX_CONCURRENT_JOBS",
-                intValue(env, "MAX_ACTIVE_JOBS", DEFAULT_MAX_CONCURRENT_JOBS));
+        int maxConcurrentJobs = RepositoryJobCapacity.configuredLimit(env);
 
         Duration readBlockTimeout;
         if (env.containsKey("READ_BLOCK_TIMEOUT_MS") && !env.get("READ_BLOCK_TIMEOUT_MS").isBlank()) {

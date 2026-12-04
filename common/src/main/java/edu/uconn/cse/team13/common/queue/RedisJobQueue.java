@@ -38,7 +38,7 @@ public final class RedisJobQueue implements JobQueue, AutoCloseable {
                 return receipt
             end
             if not redis.acl_check_cmd('HSET', KEYS[2], ARGV[1], '0-0') then
-                return redis.error_reply('NOPERM cannot save job submission receipt')
+                return redis.error_reply('NOPERM cannot save receipt')
             end
             local messageId = redis.call('XADD', KEYS[1], '*', unpack(ARGV, 2))
             redis.call('HSET', KEYS[2], ARGV[1], messageId)

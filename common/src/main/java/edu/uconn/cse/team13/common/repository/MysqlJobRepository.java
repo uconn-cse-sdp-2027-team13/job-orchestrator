@@ -18,7 +18,9 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -214,8 +216,8 @@ public final class MysqlJobRepository implements JobRepository {
              PreparedStatement update = connection.prepareStatement(
                      """
                      UPDATE job
-                     SET state = ?, last_error = ?, finished_at = CURRENT_TIMESTAMP,
-                         updated_at = CURRENT_TIMESTAMP
+                     SET state = ?, last_error = ?, finished_at = CURRENT_TIMESTAMP(3),
+                         updated_at = CURRENT_TIMESTAMP(3)
                      WHERE job_id = ? AND state = ?
                      """)) {
             update.setString(1, JobState.DEAD_LETTERED.name());
@@ -245,6 +247,25 @@ public final class MysqlJobRepository implements JobRepository {
             }
         } catch (SQLException ex) {
             throw new IllegalStateException("Failed to count active jobs", ex);
+        }
+    }
+
+    @Override
+    public Map<JobState, Long> countJobsByState() {
+        var counts = new EnumMap<JobState, Long>(JobState.class);
+        for (JobState state : JobState.values()) {
+            counts.put(state, 0L);
+        }
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     "SELECT state, COUNT(*) FROM job GROUP BY state");
+             ResultSet rs = statement.executeQuery()) {
+            while (rs.next()) {
+                counts.put(JobState.valueOf(rs.getString(1)), rs.getLong(2));
+            }
+            return counts;
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to count jobs by state", ex);
         }
     }
 

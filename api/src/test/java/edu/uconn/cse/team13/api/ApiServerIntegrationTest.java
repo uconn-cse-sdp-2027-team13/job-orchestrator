@@ -17,6 +17,8 @@ import edu.uconn.cse.team13.common.queue.JobQueue;
 import edu.uconn.cse.team13.common.queue.QueuedJob;
 import edu.uconn.cse.team13.common.repository.MysqlJobRepository;
 import edu.uconn.cse.team13.common.storage.StorageClient;
+import edu.uconn.cse.team13.common.stats.StatsService;
+import io.lettuce.core.api.sync.RedisCommands;
 import edu.uconn.cse.team13.producer.generator.CsvDataGenerator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -25,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.Proxy;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -64,6 +67,7 @@ class ApiServerIntegrationTest {
     private HttpClient http;
     private ObjectMapper mapper;
     private String baseUrl;
+    private final AtomicBoolean statsRedisHealthy = new AtomicBoolean(true);
 
     @BeforeEach
     void setUp() throws Exception {
@@ -145,7 +149,15 @@ class ApiServerIntegrationTest {
         storage = new InMemoryStorage();
         Clock fixedClock = Clock.fixed(Instant.parse("2026-11-30T12:00:00Z"), ZoneOffset.UTC);
         service = new ApiService(queue, repository, storage, new CsvDataGenerator(), fixedClock);
-        server = new ApiServer(service, "127.0.0.1", 0);
+        @SuppressWarnings("unchecked")
+        RedisCommands<String, String> statsRedis = (RedisCommands<String, String>) Proxy.newProxyInstance(
+                RedisCommands.class.getClassLoader(), new Class<?>[]{RedisCommands.class}, (proxy, method, args) -> {
+                    if (!statsRedisHealthy.get()) throw new IllegalStateException("Redis unavailable");
+                    if (method.getName().equals("eval")) return List.of(100L, 1L, 4L, 2L, 3L);
+                    throw new UnsupportedOperationException(method.getName());
+                });
+        StatsService stats = new StatsService(repository, statsRedis, Map.of("MAX_CONCURRENT_JOBS", "4"));
+        server = new ApiServer(service, "127.0.0.1", 0, stats::snapshot);
         server.start();
 
         baseUrl = "http://127.0.0.1:" + server.getPort();
@@ -159,6 +171,52 @@ class ApiServerIntegrationTest {
     void tearDown() {
         server.close();
         dataSource.close();
+    }
+
+    @Test
+    void statsAndMetricsExposeAllStatesAndSharedConcurrency() throws Exception {
+        for (JobState state : JobState.values()) {
+            insertJob(UUID.randomUUID(), "test.csv", state, 1, null, null);
+        }
+        HttpResponse<String> response = get("/api/v1/stats");
+        assertEquals(200, response.statusCode());
+        assertEquals("no-store", response.headers().firstValue("Cache-Control").orElseThrow());
+        var stats = mapper.readTree(response.body());
+        for (JobState state : JobState.values()) assertEquals(1, stats.path("jobs").path(state.name()).asLong());
+        assertEquals(2, stats.path("concurrency").path("usedSlots").asLong());
+        assertEquals(4, stats.path("concurrency").path("maxConcurrentJobs").asInt());
+        assertEquals(2, stats.path("concurrency").path("availableSlots").asLong());
+        assertEquals(6, stats.path("redis").path("backlog").asLong());
+        assertEquals("orchestrator-consumers", stats.path("redis").path("consumerGroup").asText());
+        HttpResponse<String> metrics = get("/metrics");
+        assertEquals(200, metrics.statusCode());
+        assertTrue(metrics.headers().firstValue("Content-Type").orElseThrow().startsWith("text/plain; version=0.0.4"));
+        for (JobState state : JobState.values()) {
+            assertTrue(metrics.body().contains("orchestrator_jobs{state=\"" + state.name() + "\"} 1\n"));
+        }
+        assertTrue(metrics.body().contains("orchestrator_concurrency_used_slots 2\n"));
+        assertEquals(405, postJson("/api/v1/stats", "{}").statusCode());
+        assertEquals(405, postJson("/metrics", "{}").statusCode());
+        assertEquals(404, get("/api/v1/stats/extra").statusCode());
+        assertEquals(404, get("/metrics/extra").statusCode());
+    }
+
+    @Test
+    void statsReturnServiceUnavailableInsteadOfFalseZeroesWhenRedisFails() throws Exception {
+        statsRedisHealthy.set(false);
+        HttpResponse<String> statsResponse = get("/api/v1/stats");
+        HttpResponse<String> metricsResponse = get("/metrics");
+        assertEquals(503, statsResponse.statusCode());
+        assertEquals(503, metricsResponse.statusCode());
+        assertEquals("no-store", statsResponse.headers().firstValue("Cache-Control").orElseThrow());
+        assertEquals("no-store", metricsResponse.headers().firstValue("Cache-Control").orElseThrow());
+    }
+
+    @Test
+    void statsReturnServiceUnavailableWhenDatabaseFails() throws Exception {
+        dataSource.close();
+        assertEquals(503, get("/api/v1/stats").statusCode());
+        assertEquals(503, get("/metrics").statusCode());
     }
 
     @Test
