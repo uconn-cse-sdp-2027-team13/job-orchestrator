@@ -6,6 +6,7 @@ import edu.uconn.cse.team13.common.queue.RedisJobQueueConfig;
 import edu.uconn.cse.team13.common.repository.JobRepository;
 import edu.uconn.cse.team13.common.repository.MysqlJobRepository;
 import edu.uconn.cse.team13.common.storage.S3StorageClient;
+import edu.uconn.cse.team13.common.stats.StatsService;
 import edu.uconn.cse.team13.producer.generator.CsvDataGenerator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -46,7 +47,8 @@ public final class ApiApplication {
         S3StorageClient storage = new S3StorageClient(config.storage());
 
         ApiService service = new ApiService(queue, repository, storage, new CsvDataGenerator());
-        ApiServer server = new ApiServer(service, config.host(), config.port());
+        StatsService stats = StatsService.connect(repository, config.redisUri(), System.getenv());
+        ApiServer server = new ApiServer(service, config.host(), config.port(), stats::snapshot);
         ScheduledExecutorService submissionWorker = Executors.newSingleThreadScheduledExecutor(
                 task -> new Thread(task, "api-submission-retry"));
         CountDownLatch stopLatch = new CountDownLatch(1);
@@ -57,6 +59,7 @@ public final class ApiApplication {
             submissionWorker.shutdownNow();
             closeQuietly(queue, "RedisJobQueue");
             closeQuietly(storage, "S3StorageClient");
+            closeQuietly(stats, "StatsService");
             if (dataSource instanceof AutoCloseable closeable) {
                 closeQuietly(closeable, "DataSource");
             }
