@@ -207,6 +207,30 @@ public final class MysqlJobRepository implements JobRepository {
     }
 
     @Override
+    public boolean markDeadLettered(UUID jobId, String reason) {
+        Objects.requireNonNull(jobId, "jobId must not be null");
+        Objects.requireNonNull(reason, "reason must not be null");
+
+        String id = jobId.toString();
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement update = connection.prepareStatement(
+                     """
+                     UPDATE job
+                     SET state = ?, last_error = ?, finished_at = CURRENT_TIMESTAMP(3),
+                         updated_at = CURRENT_TIMESTAMP(3)
+                     WHERE job_id = ? AND state = ?
+                     """)) {
+            update.setString(1, JobState.DEAD_LETTERED.name());
+            update.setString(2, reason);
+            update.setString(3, id);
+            update.setString(4, JobState.QUEUED.name());
+            return update.executeUpdate() == 1;
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to mark job DEAD_LETTERED: " + id, ex);
+        }
+    }
+
+    @Override
     public int countActiveJobs() {
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(

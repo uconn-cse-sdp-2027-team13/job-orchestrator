@@ -4,6 +4,7 @@ import edu.uconn.cse.team13.common.model.JobMessage;
 import edu.uconn.cse.team13.common.model.JobState;
 import edu.uconn.cse.team13.common.queue.JobQueue;
 import edu.uconn.cse.team13.statustracker.StatusRepository.AttemptOutcome;
+import edu.uconn.cse.team13.statustracker.StatusRepository.PendingDeadLetter;
 import edu.uconn.cse.team13.statustracker.StatusRepository.PendingOutboxSubmission;
 import edu.uconn.cse.team13.statustracker.StatusRepository.RetryableJob;
 import edu.uconn.cse.team13.statustracker.StatusRepository.StaleActiveJob;
@@ -30,6 +31,9 @@ import java.util.concurrent.TimeUnit;
  *       them to {@code DEAD_LETTERED} if {@code max_attempts} is exhausted.</li>
  *   <li>Recovers orphaned {@code DISPATCHED}/{@code RUNNING} jobs with no active Kubernetes pod
  *       after a configurable grace period through the same retry/DLQ policy.</li>
+ *   <li>Publishes every job it moves to {@code DEAD_LETTERED} to the dead-letter stream.</li>
+ *   <li>Republishes {@code job_dead_letter_outbox} entries whose dead-letter publish failed or was
+ *       never confirmed, after the same grace period as submission outbox recovery.</li>
  *   <li>Recovers pending {@code job_submission_outbox} entries whose Redis publish failed after
  *       MySQL persistence.</li>
  * </ul>
@@ -47,6 +51,7 @@ public final class RetryJanitor implements AutoCloseable {
     private final Duration orphanGracePeriod;
     private final Duration outboxGracePeriod;
     private final int batchSize;
+    private final DeadLetterPublisher deadLetterPublisher;
 
     private ScheduledExecutorService scheduler;
 
@@ -62,6 +67,19 @@ public final class RetryJanitor implements AutoCloseable {
                 orphanGracePeriod, outboxGracePeriod, DEFAULT_BATCH_SIZE);
     }
 
+    public RetryJanitor(
+            StatusRepository repository,
+            JobQueue jobQueue,
+            PodSource podSource,
+            RetryPolicy retryPolicy,
+            Clock clock,
+            Duration orphanGracePeriod,
+            Duration outboxGracePeriod,
+            DeadLetterPublisher deadLetterPublisher) {
+        this(repository, jobQueue, podSource, retryPolicy, clock,
+                orphanGracePeriod, outboxGracePeriod, DEFAULT_BATCH_SIZE, deadLetterPublisher);
+    }
+
     RetryJanitor(
             StatusRepository repository,
             JobQueue jobQueue,
@@ -71,6 +89,20 @@ public final class RetryJanitor implements AutoCloseable {
             Duration orphanGracePeriod,
             Duration outboxGracePeriod,
             int batchSize) {
+        this(repository, jobQueue, podSource, retryPolicy, clock, orphanGracePeriod, outboxGracePeriod,
+                batchSize, new QueueDeadLetterPublisher(repository, jobQueue, clock));
+    }
+
+    RetryJanitor(
+            StatusRepository repository,
+            JobQueue jobQueue,
+            PodSource podSource,
+            RetryPolicy retryPolicy,
+            Clock clock,
+            Duration orphanGracePeriod,
+            Duration outboxGracePeriod,
+            int batchSize,
+            DeadLetterPublisher deadLetterPublisher) {
         this.repository = Objects.requireNonNull(repository, "repository must not be null");
         this.jobQueue = Objects.requireNonNull(jobQueue, "jobQueue must not be null");
         this.podSource = Objects.requireNonNull(podSource, "podSource must not be null");
@@ -82,6 +114,8 @@ public final class RetryJanitor implements AutoCloseable {
             throw new IllegalArgumentException("batchSize must be at least 1");
         }
         this.batchSize = batchSize;
+        this.deadLetterPublisher =
+                Objects.requireNonNull(deadLetterPublisher, "deadLetterPublisher must not be null");
     }
 
     /** Starts periodic janitor cycles on a background thread. */
@@ -148,7 +182,15 @@ public final class RetryJanitor implements AutoCloseable {
             logger.error("Outbox recovery pass failed", ex);
         }
 
-        return new CycleResult(retryCounts[0], retryCounts[1], orphansRecovered, outboxRecovered);
+        int deadLettersRecovered = 0;
+        try {
+            deadLettersRecovered = recoverDeadLetters(now);
+        } catch (RuntimeException ex) {
+            logger.error("Dead-letter outbox recovery pass failed", ex);
+        }
+
+        return new CycleResult(
+                retryCounts[0], retryCounts[1], orphansRecovered, outboxRecovered, deadLettersRecovered);
     }
 
     private int[] requeueDueRetries(Instant now) {
@@ -160,11 +202,14 @@ public final class RetryJanitor implements AutoCloseable {
             RetryPolicy.Decision decision =
                     retryPolicy.decide(job.attemptCount(), job.maxAttempts(), true);
             if (decision == RetryPolicy.Decision.DEAD_LETTER) {
+                String reason = DeadLetterPublisher.attemptsExhaustedReason(
+                        job.attemptCount(), retryPolicy.maxAttempts(job.maxAttempts()), job.lastError());
                 if (repository.markDeadLetteredFromRetryWait(
-                        job.jobId(), job.attemptCount(), now, job.lastError())) {
+                        job.jobId(), job.attemptCount(), now, job.lastError(), reason)) {
                     deadLettered++;
                     logger.warn("job {} exhausted max attempts ({}); marked DEAD_LETTERED",
                             job.jobId(), job.attemptCount());
+                    deadLetterPublisher.publish(job.jobId(), job.attemptCount(), reason, null, now);
                 }
                 continue;
             }
@@ -221,6 +266,11 @@ public final class RetryJanitor implements AutoCloseable {
             Instant retryAt = next == JobState.RETRY_WAIT
                     ? now.plus(retryPolicy.backoff(job.attemptCount()))
                     : null;
+            String deadLetterReason = next == JobState.DEAD_LETTERED
+                    ? DeadLetterPublisher.attemptsExhaustedReason(job.attemptCount(),
+                            retryPolicy.maxAttempts(job.maxAttempts()),
+                            "OrphanedAttempt: No active Kubernetes pod found after grace period")
+                    : null;
 
             AttemptOutcome outcome = new AttemptOutcome(
                     job.jobId(),
@@ -233,11 +283,15 @@ public final class RetryJanitor implements AutoCloseable {
                     null,
                     "OrphanedAttempt",
                     "No active Kubernetes pod found after grace period",
-                    retryAt);
+                    retryAt,
+                    deadLetterReason);
             if (repository.completeOrphanedAttempt(outcome, job.state(), job.observedUpdatedAt())) {
                 recovered++;
                 logger.warn("Recovered orphaned job {} attempt {} ({} -> {})",
                         job.jobId(), job.attemptCount(), job.state(), next);
+                if (next == JobState.DEAD_LETTERED) {
+                    deadLetterPublisher.publish(job.jobId(), job.attemptCount(), deadLetterReason, null, now);
+                }
             }
         }
         return recovered;
@@ -273,6 +327,25 @@ public final class RetryJanitor implements AutoCloseable {
         return recovered;
     }
 
+    /**
+     * Republishes dead-letter records that were recorded in {@code job_dead_letter_outbox} with the
+     * {@code DEAD_LETTERED} transition but never confirmed on the dead-letter stream (for example
+     * because Redis was down). The publisher deletes each row once Redis has the record.
+     */
+    private int recoverDeadLetters(Instant now) {
+        List<PendingDeadLetter> pending =
+                repository.findPendingDeadLetters(now.minus(outboxGracePeriod), batchSize);
+        int recovered = 0;
+        for (PendingDeadLetter entry : pending) {
+            if (deadLetterPublisher.publish(
+                    entry.jobId(), entry.attempt(), entry.reason(), entry.exitCode(), entry.deadLetteredAt())) {
+                recovered++;
+                logger.info("Recovered dead-letter record for job {} attempt {}", entry.jobId(), entry.attempt());
+            }
+        }
+        return recovered;
+    }
+
     private static String key(UUID jobId, int attempt) {
         return jobId + "#" + attempt;
     }
@@ -289,6 +362,7 @@ public final class RetryJanitor implements AutoCloseable {
             int requeued,
             int deadLettered,
             int orphansRecovered,
-            int outboxRecovered) {
+            int outboxRecovered,
+            int deadLettersRecovered) {
     }
 }

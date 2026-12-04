@@ -1,5 +1,7 @@
 package edu.uconn.cse.team13.statustracker;
 
+import edu.uconn.cse.team13.common.queue.RedisJobQueueConfig;
+
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.Map;
@@ -11,6 +13,7 @@ import java.util.Set;
  * only by configuration).
  *
  * @param namespace namespace to watch; {@code null} means the pod's own namespace
+ * @param deadLetterStreamKey stream that receives dead-lettered jobs ({@code REDIS_DLQ_STREAM})
  */
 public record StatusTrackerConfig(
         String jdbcUrl,
@@ -28,7 +31,8 @@ public record StatusTrackerConfig(
         String consumerName,
         Duration janitorInterval,
         Duration orphanGracePeriod,
-        Duration outboxGracePeriod) {
+        Duration outboxGracePeriod,
+        String deadLetterStreamKey) {
 
     public StatusTrackerConfig {
         Objects.requireNonNull(janitorInterval, "janitorInterval must not be null");
@@ -43,6 +47,9 @@ public record StatusTrackerConfig(
         if (outboxGracePeriod.isNegative()) {
             throw new IllegalArgumentException("OUTBOX_GRACE_SECONDS must not be negative");
         }
+        deadLetterStreamKey = deadLetterStreamKey == null || deadLetterStreamKey.isBlank()
+                ? DEFAULT_DEAD_LETTER_STREAM_KEY
+                : deadLetterStreamKey.trim();
     }
 
     /** Matches the container name {@code KubernetesJobBuilder} gives the workload in every Job pod. */
@@ -50,6 +57,7 @@ public record StatusTrackerConfig(
     public static final String DEFAULT_REDIS_HOST = "localhost";
     public static final int DEFAULT_REDIS_PORT = 6379;
     public static final String DEFAULT_STREAM_KEY = "jobs:stream";
+    public static final String DEFAULT_DEAD_LETTER_STREAM_KEY = RedisJobQueueConfig.DEFAULT_DEAD_LETTER_STREAM_KEY;
     public static final String DEFAULT_CONSUMER_GROUP = "orchestrator-consumers";
     public static final String DEFAULT_CONSUMER_NAME = "status-tracker-1";
     public static final int DEFAULT_JANITOR_INTERVAL_SECONDS = 5;
@@ -64,7 +72,7 @@ public record StatusTrackerConfig(
      * {@code MAX_ATTEMPTS} (default 3), {@code RETRY_INITIAL_DELAY_SECONDS} (default 60),
      * {@code RECONNECT_MIN_SECONDS} (default 2), {@code RECONNECT_MAX_SECONDS} (default 60),
      * {@code REDIS_URI} (or {@code REDIS_HOST}/{@code REDIS_PORT}), {@code REDIS_STREAM},
-     * {@code REDIS_GROUP}, {@code REDIS_CONSUMER_NAME},
+     * {@code REDIS_GROUP}, {@code REDIS_CONSUMER_NAME}, {@code REDIS_DLQ_STREAM} (default {@code jobs:dlq}),
      * {@code JANITOR_INTERVAL_SECONDS} (default 5), {@code ORPHAN_GRACE_SECONDS} (default 120),
      * {@code OUTBOX_GRACE_SECONDS} (default 10).
      */
@@ -106,7 +114,8 @@ public record StatusTrackerConfig(
                 consumerName,
                 Duration.ofSeconds(intValue(env, "JANITOR_INTERVAL_SECONDS", DEFAULT_JANITOR_INTERVAL_SECONDS)),
                 Duration.ofSeconds(intValue(env, "ORPHAN_GRACE_SECONDS", DEFAULT_ORPHAN_GRACE_SECONDS)),
-                Duration.ofSeconds(intValue(env, "OUTBOX_GRACE_SECONDS", DEFAULT_OUTBOX_GRACE_SECONDS)));
+                Duration.ofSeconds(intValue(env, "OUTBOX_GRACE_SECONDS", DEFAULT_OUTBOX_GRACE_SECONDS)),
+                env.get("REDIS_DLQ_STREAM"));
     }
 
     private static String required(Map<String, String> env, String primaryKey, String fallbackKey) {

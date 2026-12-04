@@ -3,6 +3,7 @@ package edu.uconn.cse.team13.consumer;
 import edu.uconn.cse.team13.common.capacity.JobCapacity;
 import edu.uconn.cse.team13.common.capacity.RepositoryJobCapacity;
 import edu.uconn.cse.team13.common.model.JobMessage;
+import edu.uconn.cse.team13.common.queue.DeadLetterRecord;
 import edu.uconn.cse.team13.common.queue.JobQueue;
 import edu.uconn.cse.team13.common.queue.QueuedJob;
 import edu.uconn.cse.team13.common.repository.JobRepository;
@@ -10,10 +11,14 @@ import edu.uconn.cse.team13.common.scheduler.JobScheduler;
 import edu.uconn.cse.team13.common.queue.InvalidQueueMessageException;
 import org.junit.jupiter.api.Test;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -22,8 +27,12 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ConsumerServiceTest {
+
+    private static final Instant NOW = Instant.parse("2026-12-04T10:00:00Z");
 
     @Test
     void processNextWaitsWhenAtCapacityWithoutReading() {
@@ -111,44 +120,137 @@ class ConsumerServiceTest {
     }
 
     @Test
-    void processNextReportsInvalidMessageWithoutAck() {
-        JobQueue queue = new JobQueue() {
-            @Override
-            public String publish(JobMessage message) {
-                throw new UnsupportedOperationException();
-            }
+    void malformedEntryIsQuarantinedThenJobDeadLetteredThenAcked() {
+        UUID jobId = UUID.fromString("22222222-2222-2222-2222-222222222222");
+        List<String> steps = new ArrayList<>();
+        List<DeadLetterRecord> deadLetters = new ArrayList<>();
+        InvalidQueueMessageException malformed = new InvalidQueueMessageException(
+                "9-0",
+                "Invalid job message at stream entry 9-0: missing or blank field: filePath",
+                Map.of("jobId", jobId.toString(), "attempt", "2", "fileName", "payments.csv"),
+                null);
+        JobQueue queue = throwingQueue(malformed, deadLetters, steps, false);
+        RecordingRepository repository = new RecordingRepository(steps, true);
 
-            @Override
-            public Optional<QueuedJob> readNext(Duration blockTimeout) {
-                throw new InvalidQueueMessageException("9-0", "bad payload");
-            }
+        ConsumerService consumer = newConsumer(queue, msg -> {
+            throw new AssertionError("must not schedule a malformed message");
+        }, repository, () -> true);
 
-            @Override
-            public void acknowledge(String queueMessageId) {
-                throw new AssertionError("must not ack invalid message");
-            }
+        assertEquals(DispatchStepResult.QUARANTINED, consumer.processNext());
+        assertEquals(List.of("dlq", "markDeadLettered:" + jobId, "ack:9-0"), steps);
 
-            @Override
-            public List<QueuedJob> reclaimStale(Duration minimumIdleTime, int limit) {
-                return List.of();
-            }
-        };
-
-        ConsumerService consumer = newConsumer(queue, msg -> "job", fakeRepository(0), () -> true);
-
-        assertEquals(DispatchStepResult.INVALID_MESSAGE, consumer.processNext());
+        DeadLetterRecord record = deadLetters.get(0);
+        assertEquals("9-0", record.originalEntryId());
+        assertEquals(jobId, record.jobId());
+        assertEquals(2, record.attempt());
+        assertEquals(DeadLetterRecord.SOURCE_CONSUMER, record.source());
+        assertEquals(malformed.getMessage(), record.reason());
+        assertEquals("payments.csv", record.payload().get("fileName"));
+        assertEquals(NOW, record.deadLetteredAt());
+        assertEquals(malformed.getMessage(), repository.deadLetterReasons.get(jobId));
     }
 
     @Test
-    void processNextRejectsUnsupportedSchemaVersionWithoutAck() {
-        JobMessage message = sampleMessage(2);
-        AtomicBoolean acked = new AtomicBoolean();
-        JobQueue queue = singleMessageQueue("1-0", message, id -> acked.set(true), new ArrayList<>());
+    void malformedEntryWithoutValidJobIdIsQuarantinedWithoutTouchingMySql() {
+        List<String> steps = new ArrayList<>();
+        List<DeadLetterRecord> deadLetters = new ArrayList<>();
+        JobQueue queue = throwingQueue(
+                new InvalidQueueMessageException("9-0", "bad payload", Map.of("jobId", "nope"), null),
+                deadLetters, steps, false);
 
-        ConsumerService consumer = newConsumer(queue, msg -> "job", fakeRepository(0), () -> true);
+        ConsumerService consumer = newConsumer(queue, msg -> "job", new RecordingRepository(steps, true), () -> true);
+
+        assertEquals(DispatchStepResult.QUARANTINED, consumer.processNext());
+        assertEquals(List.of("dlq", "ack:9-0"), steps);
+        assertNull(deadLetters.get(0).jobId());
+        assertEquals("nope", deadLetters.get(0).payload().get("jobId"));
+    }
+
+    @Test
+    void malformedEntryForJobThatIsNoLongerQueuedIsStillQuarantinedAndAcked() {
+        UUID jobId = UUID.randomUUID();
+        List<String> steps = new ArrayList<>();
+        JobQueue queue = throwingQueue(
+                new InvalidQueueMessageException("9-0", "bad", Map.of("jobId", jobId.toString()), null),
+                new ArrayList<>(), steps, false);
+
+        ConsumerService consumer = newConsumer(queue, msg -> "job", new RecordingRepository(steps, false), () -> true);
+
+        assertEquals(DispatchStepResult.QUARANTINED, consumer.processNext());
+        assertEquals(List.of("dlq", "markDeadLettered:" + jobId, "ack:9-0"), steps);
+    }
+
+    @Test
+    void malformedEntryStaysUnackedWhenDeadLetterPublishFails() {
+        List<String> steps = new ArrayList<>();
+        JobQueue queue = throwingQueue(
+                new InvalidQueueMessageException("9-0", "bad", Map.of("jobId", UUID.randomUUID().toString()), null),
+                new ArrayList<>(), steps, true);
+
+        ConsumerService consumer = newConsumer(queue, msg -> "job", new RecordingRepository(steps, true), () -> true);
+
+        assertEquals(DispatchStepResult.INVALID_MESSAGE, consumer.processNext());
+        assertEquals(List.of(), steps, "nothing may be marked or acked if the payload was not saved");
+    }
+
+    @Test
+    void malformedEntryStaysUnackedWhenMySqlUpdateFails() {
+        UUID jobId = UUID.randomUUID();
+        List<String> steps = new ArrayList<>();
+        JobQueue queue = throwingQueue(
+                new InvalidQueueMessageException("9-0", "bad", Map.of("jobId", jobId.toString()), null),
+                new ArrayList<>(), steps, false);
+        JobRepository repository = new RecordingRepository(steps, true) {
+            @Override
+            public boolean markDeadLettered(UUID id, String reason) {
+                throw new IllegalStateException("mysql unavailable");
+            }
+        };
+
+        ConsumerService consumer = newConsumer(queue, msg -> "job", repository, () -> true);
+
+        assertEquals(DispatchStepResult.INVALID_MESSAGE, consumer.processNext());
+        assertEquals(List.of("dlq"), steps);
+    }
+
+    @Test
+    void unsupportedSchemaVersionIsQuarantinedWithoutScheduling() {
+        JobMessage message = sampleMessage(2);
+        List<String> steps = new ArrayList<>();
+        List<DeadLetterRecord> deadLetters = new ArrayList<>();
+        JobQueue queue = singleMessageQueue("1-0", message, id -> { }, steps, deadLetters);
+        RecordingRepository repository = new RecordingRepository(steps, true);
+
+        ConsumerService consumer = newConsumer(queue, msg -> {
+            throw new AssertionError("must not schedule an unsupported message");
+        }, repository, () -> true);
+
+        assertEquals(DispatchStepResult.QUARANTINED, consumer.processNext());
+        assertEquals(List.of("read", "dlq", "markDeadLettered:" + message.jobId(), "ack"), steps);
+
+        DeadLetterRecord record = deadLetters.get(0);
+        assertEquals("1-0", record.originalEntryId());
+        assertEquals(message.jobId(), record.jobId());
+        assertEquals(1, record.attempt());
+        assertTrue(record.reason().contains("unsupported schemaVersion: 2"), record.reason());
+        assertEquals("2", record.payload().get("schemaVersion"));
+        assertEquals("incoming/payments.csv", record.payload().get("filePath"));
+    }
+
+    @Test
+    void transientDispatchFailuresAreNotDeadLettered() {
+        JobMessage message = sampleMessage(1);
+        List<String> steps = new ArrayList<>();
+        List<DeadLetterRecord> deadLetters = new ArrayList<>();
+        JobQueue queue = singleMessageQueue("1-0", message, id -> { }, steps, deadLetters);
+
+        ConsumerService consumer = newConsumer(queue, msg -> {
+            throw new IllegalStateException("cluster unavailable");
+        }, new RecordingRepository(steps, true), () -> true);
 
         assertEquals(DispatchStepResult.DISPATCH_FAILED, consumer.processNext());
-        assertFalse(acked.get());
+        assertEquals(List.of("read"), steps);
+        assertTrue(deadLetters.isEmpty());
     }
 
     private static ConsumerService newConsumer(
@@ -162,7 +264,8 @@ class ConsumerServiceTest {
                 repository,
                 capacity,
                 Duration.ofMillis(10),
-                Duration.ofMillis(10));
+                Duration.ofMillis(10),
+                Clock.fixed(NOW, ZoneOffset.UTC));
     }
 
     private static JobRepository fakeRepository(int activeJobs) {
@@ -225,6 +328,15 @@ class ConsumerServiceTest {
             JobMessage message,
             java.util.function.Consumer<String> onAck,
             List<String> steps) {
+        return singleMessageQueue(entryId, message, onAck, steps, null);
+    }
+
+    private static JobQueue singleMessageQueue(
+            String entryId,
+            JobMessage message,
+            java.util.function.Consumer<String> onAck,
+            List<String> steps,
+            List<DeadLetterRecord> deadLetters) {
         AtomicBoolean read = new AtomicBoolean();
         return new JobQueue() {
             @Override
@@ -248,9 +360,86 @@ class ConsumerServiceTest {
             }
 
             @Override
+            public String publishDeadLetter(DeadLetterRecord record) {
+                if (deadLetters == null) {
+                    throw new UnsupportedOperationException();
+                }
+                steps.add("dlq");
+                deadLetters.add(record);
+                return "dlq-" + deadLetters.size();
+            }
+
+            @Override
             public List<QueuedJob> reclaimStale(Duration minimumIdleTime, int limit) {
                 return List.of();
             }
         };
+    }
+
+    /** A queue whose next read delivers a malformed entry. */
+    private static JobQueue throwingQueue(
+            InvalidQueueMessageException malformed,
+            List<DeadLetterRecord> deadLetters,
+            List<String> steps,
+            boolean failDeadLetterPublish) {
+        return new JobQueue() {
+            @Override
+            public String publish(JobMessage message) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public Optional<QueuedJob> readNext(Duration blockTimeout) {
+                throw malformed;
+            }
+
+            @Override
+            public void acknowledge(String queueMessageId) {
+                steps.add("ack:" + queueMessageId);
+            }
+
+            @Override
+            public String publishDeadLetter(DeadLetterRecord record) {
+                if (failDeadLetterPublish) {
+                    throw new IllegalStateException("redis unavailable");
+                }
+                steps.add("dlq");
+                deadLetters.add(record);
+                return "dlq-1";
+            }
+
+            @Override
+            public List<QueuedJob> reclaimStale(Duration minimumIdleTime, int limit) {
+                return List.of();
+            }
+        };
+    }
+
+    private static class RecordingRepository implements JobRepository {
+        final Map<UUID, String> deadLetterReasons = new HashMap<>();
+        private final List<String> steps;
+        private final boolean jobIsQueued;
+
+        RecordingRepository(List<String> steps, boolean jobIsQueued) {
+            this.steps = steps;
+            this.jobIsQueued = jobIsQueued;
+        }
+
+        @Override
+        public void markDispatched(UUID jobId, int attempt, String kubernetesJobName) {
+            steps.add("markDispatched:" + kubernetesJobName);
+        }
+
+        @Override
+        public boolean markDeadLettered(UUID jobId, String reason) {
+            steps.add("markDeadLettered:" + jobId);
+            deadLetterReasons.put(jobId, reason);
+            return jobIsQueued;
+        }
+
+        @Override
+        public int countActiveJobs() {
+            return 0;
+        }
     }
 }

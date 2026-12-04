@@ -18,6 +18,11 @@ public interface StatusRepository {
 
     Optional<JobRecord> findJob(UUID jobId);
 
+    /** The job's input file name and path, used to fill in a dead-letter record. */
+    default Optional<JobFile> findJobFile(UUID jobId) {
+        return Optional.empty();
+    }
+
     /**
      * Appends a pod_event row unless it repeats what the last row for this pod already says.
      *
@@ -62,7 +67,29 @@ public interface StatusRepository {
      */
     default boolean markDeadLetteredFromRetryWait(
             UUID jobId, int expectedAttempt, Instant finishedAt, String lastError) {
+        return markDeadLetteredFromRetryWait(jobId, expectedAttempt, finishedAt, lastError, lastError);
+    }
+
+    /**
+     * Moves a {@code RETRY_WAIT} job that has exhausted {@code max_attempts} to {@code DEAD_LETTERED}
+     * and, in the same transaction, records a pending {@code job_dead_letter_outbox} entry with
+     * {@code deadLetterReason}.
+     */
+    default boolean markDeadLetteredFromRetryWait(
+            UUID jobId, int expectedAttempt, Instant finishedAt, String lastError, String deadLetterReason) {
         return false;
+    }
+
+    /**
+     * Dead-lettered jobs whose dead-letter record has not been confirmed published yet
+     * ({@code job_dead_letter_outbox} rows dead-lettered at or before {@code deadLetteredBefore}).
+     */
+    default List<PendingDeadLetter> findPendingDeadLetters(Instant deadLetteredBefore, int limit) {
+        return List.of();
+    }
+
+    /** Removes the {@code job_dead_letter_outbox} row once the dead-letter stream has the record. */
+    default void removeDeadLetter(UUID jobId, int attempt) {
     }
 
     /** Jobs in {@code DISPATCHED} or {@code RUNNING} whose last update is older than {@code updatedBefore}. */
@@ -92,6 +119,9 @@ public interface StatusRepository {
      * @param maxAttempts value of {@code job.max_attempts}, or {@code null} if unset
      */
     record JobRecord(UUID jobId, JobState state, int attemptCount, Integer maxAttempts) {
+    }
+
+    record JobFile(String fileName, String filePath) {
     }
 
     record ActiveAttempt(UUID jobId, int attempt, JobState state) {
@@ -126,6 +156,15 @@ public interface StatusRepository {
             JobState jobState) {
     }
 
+    /** A {@code job_dead_letter_outbox} row: everything needed to rebuild the dead-letter record. */
+    record PendingDeadLetter(
+            UUID jobId,
+            int attempt,
+            String reason,
+            Integer exitCode,
+            Instant deadLetteredAt) {
+    }
+
     record PodEventRecord(
             UUID jobId,
             String podName,
@@ -139,6 +178,9 @@ public interface StatusRepository {
      * @param newState SUCCEEDED, RETRY_WAIT, or DEAD_LETTERED
      * @param lastError text for {@code job.last_error}; {@code null} leaves it unchanged
      * @param retryAt next retry timestamp when {@code newState == RETRY_WAIT}; {@code null} otherwise
+     * @param deadLetterReason cause written to {@code job_dead_letter_outbox} when
+     *                         {@code newState == DEAD_LETTERED}; {@code null} falls back to
+     *                         {@code lastError}
      */
     record AttemptOutcome(
             UUID jobId,
@@ -151,7 +193,24 @@ public interface StatusRepository {
             Integer exitCode,
             String failureReason,
             String lastError,
-            Instant retryAt) {
+            Instant retryAt,
+            String deadLetterReason) {
+
+        public AttemptOutcome(
+                UUID jobId,
+                int attempt,
+                JobState newState,
+                String podName,
+                String nodeName,
+                Instant startedAt,
+                Instant endedAt,
+                Integer exitCode,
+                String failureReason,
+                String lastError,
+                Instant retryAt) {
+            this(jobId, attempt, newState, podName, nodeName, startedAt, endedAt,
+                    exitCode, failureReason, lastError, retryAt, null);
+        }
 
         public AttemptOutcome(
                 UUID jobId,

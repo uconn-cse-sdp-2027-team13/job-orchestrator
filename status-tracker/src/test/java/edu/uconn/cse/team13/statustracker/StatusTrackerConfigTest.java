@@ -144,5 +144,17 @@ class StatusTrackerConfigTest {
                 "DB_PASSWORD", "secret",
                 "OUTBOX_GRACE_SECONDS", "-5")));
     }
-}
 
+    @Test
+    void fromEnvReadsDeadLetterStream() {
+        Map<String, String> base = Map.of(
+                "JDBC_URL", "jdbc:mysql://localhost:3306/app",
+                "DB_USER", "app",
+                "DB_PASSWORD", "secret");
+        assertEquals("jobs:dlq", StatusTrackerConfig.fromEnv(base).deadLetterStreamKey());
+
+        Map<String, String> custom = new java.util.HashMap<>(base);
+        custom.put("REDIS_DLQ_STREAM", " team13:dlq ");
+        assertEquals("team13:dlq", StatusTrackerConfig.fromEnv(custom).deadLetterStreamKey());
+    }
+}

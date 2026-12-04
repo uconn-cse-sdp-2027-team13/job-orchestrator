@@ -30,8 +30,10 @@ public final class ConsumerApplication {
 
     public static void main(String[] args) {
         ConsumerConfig config = ConsumerConfig.fromEnv(System.getenv());
-        logger.info("Starting ConsumerApplication with stream={}, group={}, consumerName={}, maxConcurrentJobs={}",
-                config.streamKey(), config.consumerGroup(), config.consumerName(), config.maxConcurrentJobs());
+        logger.info("Starting ConsumerApplication with stream={}, dlqStream={}, group={}, consumerName={}, "
+                        + "maxConcurrentJobs={}",
+                config.streamKey(), config.deadLetterStreamKey(), config.consumerGroup(), config.consumerName(),
+                config.maxConcurrentJobs());
 
         DataSource dataSource = DataSourceFactory.create(config.jdbcUrl(), config.dbUser(), config.dbPassword());
         JobRepository jobRepository = new MysqlJobRepository(dataSource);
@@ -40,7 +42,8 @@ public final class ConsumerApplication {
                 config.redisUri(),
                 config.streamKey(),
                 config.consumerGroup(),
-                config.consumerName());
+                config.consumerName(),
+                config.deadLetterStreamKey());
         RedisJobQueue queue = new RedisJobQueue(queueConfig);
 
         KubernetesClient k8sClient = new KubernetesClientBuilder().build();

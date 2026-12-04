@@ -7,6 +7,8 @@ import org.junit.jupiter.api.Test;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -14,20 +16,27 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 
 class PodEventProcessorTest {
 
     private static final Clock CLOCK =
             Clock.fixed(Instant.parse("2026-11-08T13:00:00Z"), ZoneOffset.UTC);
 
+    /** One call to {@link DeadLetterPublisher#publish}. */
+    record Published(UUID jobId, int attempt, String reason, Integer exitCode) {
+    }
+
     private FakeStatusRepository repo;
     private PodEventProcessor processor;
     private UUID jobId;
+    private final List<Published> deadLetters = new ArrayList<>();
 
     @BeforeEach
     void setUp() {
         repo = new FakeStatusRepository();
-        processor = new PodEventProcessor(repo, RetryPolicy.defaults(), ExitCodePolicy.defaults(), CLOCK);
+        processor = new PodEventProcessor(repo, RetryPolicy.defaults(), ExitCodePolicy.defaults(), CLOCK,
+                (id, attempt, reason, exitCode) -> deadLetters.add(new Published(id, attempt, reason, exitCode)));
         jobId = UUID.randomUUID();
     }
 
@@ -199,5 +208,106 @@ class PodEventProcessorTest {
                 null, null, null, null, null, null);
         assertTrue(processor.handle(unlabelled, PodEventType.OBSERVED).isEmpty());
         assertTrue(repo.events.isEmpty());
+    }
+
+    @Test
+    void nonRetriableExitCodePublishesDeadLetterWithCause() {
+        repo.addJob(jobId, JobState.RUNNING, 1, 3);
+
+        processor.handle(Pods.failed(jobId, 1, 20, "Error"), PodEventType.OBSERVED);
+
+        assertEquals(JobState.DEAD_LETTERED, repo.jobs.get(jobId).state);
+        assertEquals(1, deadLetters.size());
+        Published published = deadLetters.get(0);
+        assertEquals(jobId, published.jobId());
+        assertEquals(1, published.attempt());
+        assertEquals(Integer.valueOf(20), published.exitCode());
+        assertTrue(published.reason().startsWith("Non-retriable failure (exitCode=20): Error"),
+                published.reason());
+    }
+
+    @Test
+    void exhaustedAttemptsPublishDeadLetterWithCause() {
+        repo.addJob(jobId, JobState.RUNNING, 3, 3);
+
+        processor.handle(Pods.failed(jobId, 3, 1, "Error"), PodEventType.OBSERVED);
+
+        assertEquals(1, deadLetters.size());
+        assertEquals(3, deadLetters.get(0).attempt());
+        assertEquals(Integer.valueOf(1), deadLetters.get(0).exitCode());
+        assertTrue(deadLetters.get(0).reason().startsWith("Attempts exhausted (3 of 3): Error"),
+                deadLetters.get(0).reason());
+    }
+
+    @Test
+    void podDeletedOnLastAttemptPublishesDeadLetterWithoutExitCode() {
+        repo.addJob(jobId, JobState.RUNNING, 3, null);
+
+        processor.handle(Pods.running(jobId, 3), PodEventType.DELETED);
+
+        assertEquals(JobState.DEAD_LETTERED, repo.jobs.get(jobId).state);
+        assertEquals(1, deadLetters.size());
+        assertEquals(null, deadLetters.get(0).exitCode());
+        assertTrue(deadLetters.get(0).reason().startsWith("Attempts exhausted (3 of 3): PodDeleted"),
+                deadLetters.get(0).reason());
+    }
+
+    @Test
+    void retriesSuccessesAndReplaysDoNotPublishDeadLetters() {
+        UUID succeeded = UUID.randomUUID();
+        repo.addJob(jobId, JobState.RUNNING, 1, 3);
+        repo.addJob(succeeded, JobState.RUNNING, 1, 3);
+
+        processor.handle(Pods.failed(jobId, 1, 137, "OOMKilled"), PodEventType.OBSERVED);
+        processor.handle(Pods.succeeded(succeeded, 1), PodEventType.OBSERVED);
+        assertTrue(deadLetters.isEmpty());
+
+        UUID terminal = UUID.randomUUID();
+        repo.addJob(terminal, JobState.RUNNING, 1, 3);
+        processor.handle(Pods.failed(terminal, 1, 20, "Error"), PodEventType.OBSERVED);
+        processor.handle(Pods.failed(terminal, 1, 20, "Error"), PodEventType.OBSERVED);
+        processor.handle(Pods.failed(terminal, 1, 20, "Error"), PodEventType.DELETED);
+        assertEquals(1, deadLetters.size(), "a dead-lettered job is published once");
+    }
+
+    @Test
+    void deadLetterPublishFailureDoesNotUndoMySqlTransition() {
+        PodEventProcessor failing = new PodEventProcessor(repo, RetryPolicy.defaults(),
+                ExitCodePolicy.defaults(), CLOCK, new QueueDeadLetterPublisher(repo, new ThrowingQueue(), CLOCK));
+        repo.addJob(jobId, JobState.RUNNING, 1, 3);
+
+        Optional<JobState> result = failing.handle(Pods.failed(jobId, 1, 20, "Error"), PodEventType.OBSERVED);
+
+        assertEquals(Optional.of(JobState.DEAD_LETTERED), result);
+        assertEquals(JobState.DEAD_LETTERED, repo.jobs.get(jobId).state);
+        assertFalse(new QueueDeadLetterPublisher(repo, new ThrowingQueue(), CLOCK).publish(jobId, 1, "x", 20));
+    }
+
+    /** A queue whose broker is down. */
+    private static final class ThrowingQueue implements edu.uconn.cse.team13.common.queue.JobQueue {
+        @Override
+        public String publish(edu.uconn.cse.team13.common.model.JobMessage message) {
+            throw new IllegalStateException("redis down");
+        }
+
+        @Override
+        public String publishDeadLetter(edu.uconn.cse.team13.common.queue.DeadLetterRecord record) {
+            throw new IllegalStateException("redis down");
+        }
+
+        @Override
+        public Optional<edu.uconn.cse.team13.common.queue.QueuedJob> readNext(java.time.Duration blockTimeout) {
+            return Optional.empty();
+        }
+
+        @Override
+        public void acknowledge(String queueMessageId) {
+        }
+
+        @Override
+        public List<edu.uconn.cse.team13.common.queue.QueuedJob> reclaimStale(
+                java.time.Duration minimumIdleTime, int limit) {
+            return List.of();
+        }
     }
 }

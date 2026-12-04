@@ -21,6 +21,8 @@ final class FakeStatusRepository implements StatusRepository {
         Instant startedAt;
         Instant finishedAt;
         String lastError;
+        String fileName = "input.csv";
+        String filePath = "jobs/input.csv";
     }
 
     final Map<UUID, Job> jobs = new ConcurrentHashMap<>();
@@ -48,6 +50,12 @@ final class FakeStatusRepository implements StatusRepository {
         return job == null
                 ? Optional.empty()
                 : Optional.of(new JobRecord(jobId, job.state, job.attemptCount, job.maxAttempts));
+    }
+
+    @Override
+    public Optional<JobFile> findJobFile(UUID jobId) {
+        Job job = jobs.get(jobId);
+        return job == null ? Optional.empty() : Optional.of(new JobFile(job.fileName, job.filePath));
     }
 
     @Override

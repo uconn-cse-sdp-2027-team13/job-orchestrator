@@ -34,21 +34,25 @@ public final class StatusTrackerApplication {
         PodSource podSource = new Fabric8PodSource(client, config.namespace(), config.workloadContainer());
 
         Clock clock = Clock.systemUTC();
+        RedisJobQueue jobQueue = new RedisJobQueue(new RedisJobQueueConfig(
+                config.redisUri(),
+                config.streamKey(),
+                config.consumerGroup(),
+                config.consumerName(),
+                config.deadLetterStreamKey()));
+        DeadLetterPublisher deadLetterPublisher = new QueueDeadLetterPublisher(repository, jobQueue, clock);
+
         PodEventProcessor processor = new PodEventProcessor(
                 repository,
                 config.retryPolicy(),
                 new ExitCodePolicy(config.nonRetriableExitCodes()),
-                clock);
+                clock,
+                deadLetterPublisher);
         Reconciler reconciler = new Reconciler(podSource, processor, repository);
 
         StatusTrackerService service = new StatusTrackerService(
                 podSource, processor, reconciler, config.minBackoff(), config.maxBackoff());
 
-        RedisJobQueue jobQueue = new RedisJobQueue(new RedisJobQueueConfig(
-                config.redisUri(),
-                config.streamKey(),
-                config.consumerGroup(),
-                config.consumerName()));
         RetryJanitor janitor = new RetryJanitor(
                 repository,
                 jobQueue,
@@ -56,7 +60,8 @@ public final class StatusTrackerApplication {
                 config.retryPolicy(),
                 clock,
                 config.orphanGracePeriod(),
-                config.outboxGracePeriod());
+                config.outboxGracePeriod(),
+                deadLetterPublisher);
 
         // Design doc 8.5: close the watch cleanly; startup reconciliation covers anything missed.
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
