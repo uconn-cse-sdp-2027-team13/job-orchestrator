@@ -1,11 +1,13 @@
 package edu.uconn.cse.team13.statustracker;
 
+import java.time.Instant;
 import java.util.UUID;
 
 /**
  * Called after a job has been moved to {@code DEAD_LETTERED} in MySQL, to put a record of it on the
  * dead-letter stream (design doc 8.3). MySQL stays the record of truth, so implementations must
- * not throw: a failed publish is logged and the job's state is unaffected.
+ * not throw: a failed publish is logged, the job's state is unaffected, and the
+ * {@code job_dead_letter_outbox} row written with the transition lets the retry janitor try again.
  */
 @FunctionalInterface
 public interface DeadLetterPublisher {
@@ -18,6 +20,14 @@ public interface DeadLetterPublisher {
      * @return {@code true} if the record was published
      */
     boolean publish(UUID jobId, int attempt, String reason, Integer exitCode);
+
+    /**
+     * Same as {@link #publish(UUID, int, String, Integer)}, stamping the record with the time the job
+     * was dead-lettered instead of the time of publishing.
+     */
+    default boolean publish(UUID jobId, int attempt, String reason, Integer exitCode, Instant deadLetteredAt) {
+        return publish(jobId, attempt, reason, exitCode);
+    }
 
     /** Reason text for a failure the exit-code policy marks as non-retriable. */
     static String nonRetriableReason(Integer exitCode, String detail) {

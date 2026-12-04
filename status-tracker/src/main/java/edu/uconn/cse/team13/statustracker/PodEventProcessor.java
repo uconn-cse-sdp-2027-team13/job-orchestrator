@@ -147,22 +147,25 @@ public final class PodEventProcessor {
         Instant retryAt = next == JobState.RETRY_WAIT
                 ? clock.instant().plus(retryPolicy.backoff(job.attemptCount())).truncatedTo(ChronoUnit.MILLIS)
                 : null;
+        String deadLetterReason = next != JobState.DEAD_LETTERED
+                ? null
+                : retriable
+                        ? DeadLetterPublisher.attemptsExhaustedReason(
+                                job.attemptCount(), retryPolicy.maxAttempts(job.maxAttempts()), lastError)
+                        : DeadLetterPublisher.nonRetriableReason(exitCode, lastError);
 
         AttemptOutcome outcome = new AttemptOutcome(
                 job.jobId(), job.attemptCount(), next,
                 pod.podName(), pod.nodeName(), pod.startedAt(), endedAt(pod),
-                exitCode, reason, lastError, retryAt);
+                exitCode, reason, lastError, retryAt, deadLetterReason);
         Optional<JobState> applied = apply(outcome);
         if (applied.isPresent() && next == JobState.RETRY_WAIT) {
             logger.info("job {} attempt {} failed ({}); next attempt at {} (after {})",
                     job.jobId(), job.attemptCount(), reason, retryAt, retryPolicy.backoff(job.attemptCount()));
         }
         if (applied.isPresent() && next == JobState.DEAD_LETTERED) {
-            String cause = retriable
-                    ? DeadLetterPublisher.attemptsExhaustedReason(
-                            job.attemptCount(), retryPolicy.maxAttempts(job.maxAttempts()), lastError)
-                    : DeadLetterPublisher.nonRetriableReason(exitCode, lastError);
-            deadLetterPublisher.publish(job.jobId(), job.attemptCount(), cause, exitCode);
+            deadLetterPublisher.publish(
+                    job.jobId(), job.attemptCount(), deadLetterReason, exitCode, outcome.endedAt());
         }
         return applied;
     }

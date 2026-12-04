@@ -68,6 +68,16 @@ class JdbcStatusRepositoryTest {
                         CONSTRAINT fk_submission_job FOREIGN KEY (job_id) REFERENCES job(job_id)
                     )""");
             s.execute("""
+                    CREATE TABLE job_dead_letter_outbox (
+                        job_id VARCHAR(36) NOT NULL,
+                        attempt INT UNSIGNED NOT NULL,
+                        reason TEXT NOT NULL,
+                        exit_code INT,
+                        dead_lettered_at DATETIME(3) NOT NULL,
+                        PRIMARY KEY (job_id, attempt),
+                        CONSTRAINT fk_dead_letter_job FOREIGN KEY (job_id) REFERENCES job(job_id)
+                    )""");
+            s.execute("""
                     CREATE TABLE job_attempt (
                         attempt_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
                         job_id VARCHAR(36) NOT NULL,
@@ -301,6 +311,63 @@ class JdbcStatusRepositoryTest {
         assertFalse(repository.completeOrphanedAttempt(secondOutcome, JobState.RUNNING, T1));
         assertTrue(repository.completeOrphanedAttempt(secondOutcome, JobState.RUNNING, T0));
         assertEquals(2, count("job_attempt"));
+    }
+
+    @Test
+    void deadLetteredCompletionWritesAnOutboxRowInTheSameTransaction() throws SQLException {
+        insertJob(jobId, JobState.RUNNING, 1, 3);
+
+        assertTrue(repository.completeAttempt(new AttemptOutcome(
+                jobId, 1, JobState.DEAD_LETTERED, "pod-a", "node-1", T0, T1, 20,
+                "Error", "Error: bad input", null, "Non-retriable failure (exitCode=20): Error: bad input")));
+        assertFalse(repository.completeAttempt(new AttemptOutcome(
+                jobId, 1, JobState.DEAD_LETTERED, "pod-a", "node-1", T0, T1, 20,
+                "Error", "Error: bad input", null, "Non-retriable failure (exitCode=20): Error: bad input")));
+
+        assertEquals("DEAD_LETTERED", readString("state"));
+        assertEquals(1, count("job_dead_letter_outbox"));
+        assertTrue(repository.findPendingDeadLetters(T1.minusMillis(1), 10).isEmpty());
+        var pending = repository.findPendingDeadLetters(T1, 10);
+        assertEquals(1, pending.size());
+        assertEquals(jobId, pending.get(0).jobId());
+        assertEquals(1, pending.get(0).attempt());
+        assertEquals(20, pending.get(0).exitCode());
+        assertEquals(T1, pending.get(0).deadLetteredAt());
+        assertEquals("Non-retriable failure (exitCode=20): Error: bad input", pending.get(0).reason());
+
+        repository.removeDeadLetter(jobId, 1);
+        assertEquals(0, count("job_dead_letter_outbox"));
+    }
+
+    @Test
+    void retryWaitAndSucceededCompletionsWriteNoDeadLetterOutboxRow() throws SQLException {
+        UUID other = UUID.randomUUID();
+        insertJob(jobId, JobState.RUNNING, 1, 3);
+        insertJob(other, JobState.RUNNING, 1, 3);
+
+        assertTrue(repository.completeAttempt(new AttemptOutcome(
+                jobId, 1, JobState.RETRY_WAIT, "pod-a", null, T0, T1, 1, "Error", "Error", T1)));
+        assertTrue(repository.completeAttempt(new AttemptOutcome(
+                other, 1, JobState.SUCCEEDED, "pod-b", null, T0, T1, 0, null, null)));
+
+        assertEquals(0, count("job_dead_letter_outbox"));
+    }
+
+    @Test
+    void markDeadLetteredFromRetryWaitWritesAnOutboxRowWithoutExitCode() throws SQLException {
+        insertJob(jobId, JobState.RETRY_WAIT, 3, 3);
+
+        assertTrue(repository.markDeadLetteredFromRetryWait(
+                jobId, 3, T1, "OOMKilled", "Attempts exhausted (3 of 3): OOMKilled"));
+        assertFalse(repository.markDeadLetteredFromRetryWait(
+                jobId, 3, T1, "OOMKilled", "Attempts exhausted (3 of 3): OOMKilled"));
+
+        var pending = repository.findPendingDeadLetters(T1, 10);
+        assertEquals(1, pending.size());
+        assertEquals(3, pending.get(0).attempt());
+        assertNull(pending.get(0).exitCode());
+        assertEquals("Attempts exhausted (3 of 3): OOMKilled", pending.get(0).reason());
+        assertEquals("OOMKilled", readString("last_error"));
     }
 
     private PodEventRecord event(PodEventType type, PodPhase phase) {

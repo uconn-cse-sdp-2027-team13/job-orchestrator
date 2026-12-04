@@ -2,10 +2,13 @@ package edu.uconn.cse.team13.statustracker;
 
 import com.zaxxer.hikari.HikariDataSource;
 import edu.uconn.cse.team13.common.db.DataSourceFactory;
+import edu.uconn.cse.team13.common.model.JobMessage;
 import edu.uconn.cse.team13.common.model.JobState;
 import edu.uconn.cse.team13.common.queue.DeadLetterRecord;
 import edu.uconn.cse.team13.common.queue.InMemoryRedisStreams;
 import edu.uconn.cse.team13.common.queue.JobMessageCodec;
+import edu.uconn.cse.team13.common.queue.JobQueue;
+import edu.uconn.cse.team13.common.queue.QueuedJob;
 import edu.uconn.cse.team13.common.queue.RedisJobQueue;
 import edu.uconn.cse.team13.common.queue.RedisJobQueueConfig;
 import edu.uconn.cse.team13.statustracker.PodSource.PodListing;
@@ -17,6 +20,7 @@ import org.junit.jupiter.api.Test;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Timestamp;
@@ -47,6 +51,7 @@ class StatusTrackerDeadLetterIntegrationTest {
     private HikariDataSource dataSource;
     private JdbcStatusRepository repository;
     private InMemoryRedisStreams redis;
+    private FlakyQueue queue;
     private TestClock clock;
     private PodEventProcessor processor;
     private RetryJanitor janitor;
@@ -105,11 +110,21 @@ class StatusTrackerDeadLetterIntegrationTest {
                         attempt INT NOT NULL,
                         CONSTRAINT fk_submission_job FOREIGN KEY (job_id) REFERENCES job(job_id)
                     )""");
+            s.execute("""
+                    CREATE TABLE job_dead_letter_outbox (
+                        job_id VARCHAR(36) NOT NULL,
+                        attempt INT UNSIGNED NOT NULL,
+                        reason TEXT NOT NULL,
+                        exit_code INT,
+                        dead_lettered_at DATETIME(3) NOT NULL,
+                        PRIMARY KEY (job_id, attempt),
+                        CONSTRAINT fk_dead_letter_job FOREIGN KEY (job_id) REFERENCES job(job_id)
+                    )""");
         }
         repository = new JdbcStatusRepository(dataSource);
         redis = new InMemoryRedisStreams();
-        RedisJobQueue queue = redis.newQueue(new RedisJobQueueConfig(
-                "redis://localhost:6379", "jobs:stream", "orchestrator-consumers", "status-tracker-1", "jobs:dlq"));
+        queue = new FlakyQueue(redis.newQueue(new RedisJobQueueConfig(
+                "redis://localhost:6379", "jobs:stream", "orchestrator-consumers", "status-tracker-1", "jobs:dlq")));
         clock = new TestClock(T0);
         RetryPolicy retryPolicy = RetryPolicy.defaults();
         DeadLetterPublisher publisher = new QueueDeadLetterPublisher(repository, queue, clock);
@@ -140,11 +155,73 @@ class StatusTrackerDeadLetterIntegrationTest {
         assertEquals(1, record.attempt());
         assertEquals(20, record.exitCode());
         assertTrue(record.reason().startsWith("Non-retriable failure (exitCode=20)"), record.reason());
-        assertEquals(T0, record.deadLetteredAt());
+        assertEquals(Pods.FINISHED, record.deadLetteredAt());
         assertEquals("payments.csv", record.payload().get(JobMessageCodec.FILE_NAME));
         assertEquals("jobs/payments.csv", record.payload().get(JobMessageCodec.FILE_PATH));
         assertEquals(jobId.toString(), record.payload().get(JobMessageCodec.JOB_ID));
         assertEquals("1", record.payload().get(JobMessageCodec.ATTEMPT));
+        assertEquals(0, outboxRows(jobId), "a confirmed publish clears the outbox row");
+    }
+
+    @Test
+    void deadLetterOutboxRowSurvivesRedisOutageAndJanitorPublishesItOnce() throws SQLException {
+        UUID jobId = UUID.randomUUID();
+        insertJob(jobId, "outage.csv", "jobs/outage.csv", JobState.RUNNING, 1, 3);
+
+        queue.down = true;
+        assertEquals(Optional.of(JobState.DEAD_LETTERED),
+                processor.handle(Pods.failed(jobId, 1, 20, "Error"), PodEventType.OBSERVED));
+
+        // MySQL has the transition and the outbox row; Redis has nothing.
+        assertEquals(JobState.DEAD_LETTERED, repository.findJob(jobId).orElseThrow().state());
+        assertEquals(1, outboxRows(jobId));
+        assertTrue(redis.entries("jobs:dlq").isEmpty());
+
+        // Still down: the janitor keeps the row.
+        clock.advance(Duration.ofSeconds(11));
+        assertEquals(0, janitor.runOnce().deadLettersRecovered());
+        assertEquals(1, outboxRows(jobId));
+
+        // Redis is back: the janitor publishes the record and clears the row.
+        queue.down = false;
+        assertEquals(1, janitor.runOnce().deadLettersRecovered());
+        assertEquals(0, outboxRows(jobId));
+        DeadLetterRecord record = onlyDeadLetter();
+        assertEquals(jobId, record.jobId());
+        assertEquals(20, record.exitCode());
+        assertEquals(Pods.FINISHED, record.deadLetteredAt());
+        assertTrue(record.reason().startsWith("Non-retriable failure (exitCode=20)"), record.reason());
+        assertEquals("jobs/outage.csv", record.payload().get(JobMessageCodec.FILE_PATH));
+
+        assertEquals(0, janitor.runOnce().deadLettersRecovered());
+        onlyDeadLetter();
+    }
+
+    @Test
+    void unclearedOutboxRowIsRepublishedWithoutDuplicatingTheDlqEntry() throws SQLException {
+        UUID jobId = UUID.randomUUID();
+        insertJob(jobId, "crash.csv", "jobs/crash.csv", JobState.RUNNING, 1, 3);
+        processor.handle(Pods.failed(jobId, 1, 20, "Error"), PodEventType.OBSERVED);
+        onlyDeadLetter();
+
+        // Simulate a crash between XADD and the outbox delete.
+        insertOutboxRow(jobId, 1, Pods.FINISHED);
+        clock.advance(Duration.ofSeconds(11));
+
+        assertEquals(1, janitor.runOnce().deadLettersRecovered());
+        assertEquals(0, outboxRows(jobId));
+        onlyDeadLetter();
+    }
+
+    @Test
+    void outboxRowYoungerThanTheGracePeriodIsLeftForTheFastPath() throws SQLException {
+        UUID jobId = UUID.randomUUID();
+        insertJob(jobId, "young.csv", "jobs/young.csv", JobState.DEAD_LETTERED, 1, 3);
+        insertOutboxRow(jobId, 1, T0.minusSeconds(5));
+
+        assertEquals(0, janitor.runOnce().deadLettersRecovered());
+        assertEquals(1, outboxRows(jobId));
+        assertTrue(redis.entries("jobs:dlq").isEmpty());
     }
 
     @Test
@@ -186,6 +263,8 @@ class StatusTrackerDeadLetterIntegrationTest {
         assertEquals(3, record.attempt());
         assertEquals(null, record.exitCode());
         assertEquals("Attempts exhausted (3 of 3): OOMKilled", record.reason());
+        assertEquals(T0, record.deadLetteredAt());
+        assertEquals(0, outboxRows(jobId));
         assertTrue(redis.entries("jobs:stream").isEmpty(), "an exhausted job must not be requeued");
     }
 
@@ -213,6 +292,33 @@ class StatusTrackerDeadLetterIntegrationTest {
         processor.handle(Pods.failed(jobId, 1, 20, "Error"), PodEventType.DELETED);
 
         onlyDeadLetter();
+    }
+
+    private int outboxRows(UUID jobId) throws SQLException {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "SELECT COUNT(*) FROM job_dead_letter_outbox WHERE job_id = ?")) {
+            ps.setString(1, jobId.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getInt(1);
+            }
+        }
+    }
+
+    private void insertOutboxRow(UUID jobId, int attempt, Instant deadLetteredAt) throws SQLException {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement("""
+                     INSERT INTO job_dead_letter_outbox (job_id, attempt, reason, exit_code, dead_lettered_at)
+                     VALUES (?, ?, ?, ?, ?)
+                     """)) {
+            ps.setString(1, jobId.toString());
+            ps.setInt(2, attempt);
+            ps.setString(3, "Non-retriable failure (exitCode=20): Error");
+            ps.setInt(4, 20);
+            ps.setTimestamp(5, Timestamp.from(deadLetteredAt), UTC);
+            ps.executeUpdate();
+        }
     }
 
     private DeadLetterRecord onlyDeadLetter() {
@@ -266,6 +372,49 @@ class StatusTrackerDeadLetterIntegrationTest {
             ps.setString(1, lastError);
             ps.setString(2, jobId.toString());
             ps.executeUpdate();
+        }
+    }
+
+    /** The real queue, except that dead-letter publishes fail while {@link #down} is set. */
+    private static final class FlakyQueue implements JobQueue {
+        private final JobQueue delegate;
+        boolean down;
+
+        FlakyQueue(JobQueue delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public String publish(JobMessage message) {
+            return delegate.publish(message);
+        }
+
+        @Override
+        public String publishSubmission(JobMessage message) {
+            return delegate.publishSubmission(message);
+        }
+
+        @Override
+        public Optional<QueuedJob> readNext(Duration blockTimeout) {
+            return delegate.readNext(blockTimeout);
+        }
+
+        @Override
+        public void acknowledge(String queueMessageId) {
+            delegate.acknowledge(queueMessageId);
+        }
+
+        @Override
+        public List<QueuedJob> reclaimStale(Duration minimumIdleTime, int limit) {
+            return delegate.reclaimStale(minimumIdleTime, limit);
+        }
+
+        @Override
+        public String publishDeadLetter(DeadLetterRecord record) {
+            if (down) {
+                throw new IllegalStateException("Redis unavailable");
+            }
+            return delegate.publishDeadLetter(record);
         }
     }
 
