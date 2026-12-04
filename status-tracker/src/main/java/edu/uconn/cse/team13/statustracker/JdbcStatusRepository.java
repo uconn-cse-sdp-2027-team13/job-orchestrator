@@ -1,5 +1,6 @@
 package edu.uconn.cse.team13.statustracker;
 
+import edu.uconn.cse.team13.common.model.JobMessage;
 import edu.uconn.cse.team13.common.model.JobState;
 
 import javax.sql.DataSource;
@@ -25,8 +26,12 @@ import java.util.UUID;
  * <p>Columns used: job(job_id, state, attempt_count, max_attempts, started_at, finished_at,
  * last_error, updated_at), job_attempt(job_id, attempt_number, pod_name, node_name, started_at,
  * ended_at, exit_code, failure_reason), pod_event(event_id, job_id, pod_name, event_type,
- * pod_phase, message, observed_at). {@code event_id} auto-increments, so the latest row for a pod
- * is found by ordering on it.
+ * pod_phase, message, observed_at), job_dead_letter_outbox(job_id, attempt, reason, exit_code,
+ * dead_lettered_at). {@code event_id} auto-increments, so the latest row for a pod is found by
+ * ordering on it.
+ *
+ * <p>Every move to {@code DEAD_LETTERED} inserts a {@code job_dead_letter_outbox} row in the same
+ * transaction, so a dead-letter record that fails to reach Redis is retried by the janitor.
  *
  * <p>All times are written as UTC into {@code DATETIME(3)} columns. {@code updated_at} uses the
  * database clock, so the MySQL session time zone must be UTC too.
@@ -71,6 +76,23 @@ public final class JdbcStatusRepository implements StatusRepository {
             }
         } catch (SQLException ex) {
             throw new IllegalStateException("Failed to read job " + jobId, ex);
+        }
+    }
+
+    @Override
+    public Optional<JobFile> findJobFile(UUID jobId) {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "SELECT file_name, file_path FROM job WHERE job_id = ?")) {
+            ps.setString(1, jobId.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return Optional.empty();
+                }
+                return Optional.of(new JobFile(rs.getString("file_name"), rs.getString("file_path")));
+            }
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to read file for job " + jobId, ex);
         }
     }
 
@@ -131,20 +153,49 @@ public final class JdbcStatusRepository implements StatusRepository {
 
     @Override
     public boolean completeAttempt(AttemptOutcome o) {
+        return executeAttemptCompletion(
+                o,
+                "WHERE job_id = ? AND attempt_count = ? AND state IN (?, ?)",
+                (ps, startIdx) -> {
+                    ps.setString(startIdx, o.jobId().toString());
+                    ps.setInt(startIdx + 1, o.attempt());
+                    ps.setString(startIdx + 2, JobState.DISPATCHED.name());
+                    ps.setString(startIdx + 3, JobState.RUNNING.name());
+                });
+    }
+
+    @Override
+    public boolean completeOrphanedAttempt(
+            AttemptOutcome o, JobState expectedState, Instant expectedUpdatedAt) {
+        String updatedAtClause = expectedUpdatedAt == null ? "updated_at IS NULL" : "updated_at = ?";
+        return executeAttemptCompletion(
+                o,
+                "WHERE job_id = ? AND attempt_count = ? AND state = ? AND " + updatedAtClause,
+                (ps, startIdx) -> {
+                    ps.setString(startIdx, o.jobId().toString());
+                    ps.setInt(startIdx + 1, o.attempt());
+                    ps.setString(startIdx + 2, expectedState.name());
+                    if (expectedUpdatedAt != null) {
+                        setInstant(ps, startIdx + 3, expectedUpdatedAt);
+                    }
+                });
+    }
+
+    private boolean executeAttemptCompletion(
+            AttemptOutcome o, String whereClause, WhereBinder whereBinder) {
         boolean finishesJob = o.newState() == JobState.SUCCEEDED || o.newState() == JobState.DEAD_LETTERED;
-        String sql = finishesJob
+        String sql = (finishesJob
                 ? """
                   UPDATE job
                   SET state = ?, started_at = COALESCE(started_at, ?), finished_at = ?,
-                      last_error = COALESCE(?, last_error), updated_at = CURRENT_TIMESTAMP(3)
-                  WHERE job_id = ? AND attempt_count = ? AND state IN (?, ?)
+                      retry_at = NULL, last_error = COALESCE(?, last_error), updated_at = CURRENT_TIMESTAMP(3)
                   """
                 : """
                   UPDATE job
-                  SET state = ?, started_at = COALESCE(started_at, ?),
+                  SET state = ?, started_at = COALESCE(started_at, ?), retry_at = ?,
                       last_error = COALESCE(?, last_error), updated_at = CURRENT_TIMESTAMP(3)
-                  WHERE job_id = ? AND attempt_count = ? AND state IN (?, ?)
-                  """;
+                  """)
+                + whereClause;
 
         try (Connection c = dataSource.getConnection()) {
             c.setAutoCommit(false);
@@ -156,16 +207,19 @@ public final class JdbcStatusRepository implements StatusRepository {
                     setInstant(ps, i++, o.startedAt());
                     if (finishesJob) {
                         setInstant(ps, i++, o.endedAt());
+                    } else {
+                        setInstant(ps, i++, o.retryAt());
                     }
                     ps.setString(i++, truncate(o.lastError()));
-                    ps.setString(i++, o.jobId().toString());
-                    ps.setInt(i++, o.attempt());
-                    ps.setString(i++, JobState.DISPATCHED.name());
-                    ps.setString(i, JobState.RUNNING.name());
+                    whereBinder.bind(ps, i);
                     applied = ps.executeUpdate() == 1;
                 }
                 if (applied) {
                     insertAttempt(c, o);
+                    if (o.newState() == JobState.DEAD_LETTERED) {
+                        String reason = firstText(o.deadLetterReason(), o.lastError(), o.failureReason());
+                        insertDeadLetter(c, o.jobId(), o.attempt(), reason, o.exitCode(), o.endedAt());
+                    }
                 }
                 c.commit();
                 return applied;
@@ -178,6 +232,11 @@ public final class JdbcStatusRepository implements StatusRepository {
         } catch (SQLException ex) {
             throw new IllegalStateException("Failed to complete attempt for " + o.jobId(), ex);
         }
+    }
+
+    @FunctionalInterface
+    private interface WhereBinder {
+        void bind(PreparedStatement ps, int startIndex) throws SQLException;
     }
 
     @Override
@@ -199,6 +258,257 @@ public final class JdbcStatusRepository implements StatusRepository {
             return result;
         } catch (SQLException ex) {
             throw new IllegalStateException("Failed to list active attempts", ex);
+        }
+    }
+
+    @Override
+    public List<RetryableJob> findDueRetries(Instant now, int limit) {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     """
+                     SELECT job_id, file_name, file_path, attempt_count, max_attempts, last_error
+                     FROM job
+                     WHERE state = ? AND (retry_at IS NULL OR retry_at <= ?)
+                     ORDER BY COALESCE(retry_at, created_at) ASC, created_at ASC
+                     LIMIT ?
+                     """)) {
+            ps.setString(1, JobState.RETRY_WAIT.name());
+            setInstant(ps, 2, now);
+            ps.setInt(3, limit);
+            List<RetryableJob> result = new ArrayList<>();
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    int max = rs.getInt("max_attempts");
+                    Integer maxAttempts = rs.wasNull() ? null : max;
+                    result.add(new RetryableJob(
+                            UUID.fromString(rs.getString("job_id")),
+                            rs.getString("file_name"),
+                            rs.getString("file_path"),
+                            rs.getInt("attempt_count"),
+                            maxAttempts,
+                            rs.getString("last_error")));
+                }
+            }
+            return result;
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to find due retries", ex);
+        }
+    }
+
+    @Override
+    public boolean requeueRetry(UUID jobId, int expectedAttempt, int nextAttempt, Instant submittedAt) {
+        try (Connection c = dataSource.getConnection()) {
+            c.setAutoCommit(false);
+            try {
+                boolean updated;
+                try (PreparedStatement ps = c.prepareStatement(
+                        """
+                        UPDATE job
+                        SET state = ?, attempt_count = ?, retry_at = NULL, k8s_job_name = NULL,
+                            updated_at = CURRENT_TIMESTAMP(3)
+                        WHERE job_id = ? AND state = ? AND attempt_count = ?
+                        """)) {
+                    ps.setString(1, JobState.QUEUED.name());
+                    ps.setInt(2, nextAttempt);
+                    ps.setString(3, jobId.toString());
+                    ps.setString(4, JobState.RETRY_WAIT.name());
+                    ps.setInt(5, expectedAttempt);
+                    updated = ps.executeUpdate() == 1;
+                }
+                if (updated) {
+                    try (PreparedStatement del = c.prepareStatement(
+                            "DELETE FROM job_submission_outbox WHERE job_id = ?")) {
+                        del.setString(1, jobId.toString());
+                        del.executeUpdate();
+                    }
+                    try (PreparedStatement ins = c.prepareStatement(
+                            """
+                            INSERT INTO job_submission_outbox (job_id, submitted_at, schema_version, attempt)
+                            VALUES (?, ?, ?, ?)
+                            """)) {
+                        ins.setString(1, jobId.toString());
+                        setInstant(ins, 2, submittedAt);
+                        ins.setInt(3, JobMessage.CURRENT_SCHEMA_VERSION);
+                        ins.setInt(4, nextAttempt);
+                        ins.executeUpdate();
+                    }
+                }
+                c.commit();
+                return updated;
+            } catch (SQLException | RuntimeException ex) {
+                c.rollback();
+                throw ex;
+            } finally {
+                c.setAutoCommit(true);
+            }
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to requeue retry for job " + jobId, ex);
+        }
+    }
+
+    @Override
+    public boolean markDeadLetteredFromRetryWait(
+            UUID jobId, int expectedAttempt, Instant finishedAt, String lastError, String deadLetterReason) {
+        try (Connection c = dataSource.getConnection()) {
+            c.setAutoCommit(false);
+            try {
+                boolean updated;
+                try (PreparedStatement ps = c.prepareStatement(
+                        """
+                        UPDATE job
+                        SET state = ?, retry_at = NULL, finished_at = COALESCE(finished_at, ?),
+                            last_error = COALESCE(?, last_error), updated_at = CURRENT_TIMESTAMP(3)
+                        WHERE job_id = ? AND state = ? AND attempt_count = ?
+                        """)) {
+                    ps.setString(1, JobState.DEAD_LETTERED.name());
+                    setInstant(ps, 2, finishedAt);
+                    ps.setString(3, truncate(lastError));
+                    ps.setString(4, jobId.toString());
+                    ps.setString(5, JobState.RETRY_WAIT.name());
+                    ps.setInt(6, expectedAttempt);
+                    updated = ps.executeUpdate() == 1;
+                }
+                if (updated) {
+                    insertDeadLetter(c, jobId, expectedAttempt,
+                            firstText(deadLetterReason, lastError), null, finishedAt);
+                }
+                c.commit();
+                return updated;
+            } catch (SQLException | RuntimeException ex) {
+                c.rollback();
+                throw ex;
+            } finally {
+                c.setAutoCommit(true);
+            }
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to mark job DEAD_LETTERED from RETRY_WAIT: " + jobId, ex);
+        }
+    }
+
+    @Override
+    public List<PendingDeadLetter> findPendingDeadLetters(Instant deadLetteredBefore, int limit) {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     """
+                     SELECT job_id, attempt, reason, exit_code, dead_lettered_at
+                     FROM job_dead_letter_outbox
+                     WHERE dead_lettered_at <= ?
+                     ORDER BY dead_lettered_at ASC, job_id ASC, attempt ASC
+                     LIMIT ?
+                     """)) {
+            setInstant(ps, 1, deadLetteredBefore);
+            ps.setInt(2, limit);
+            List<PendingDeadLetter> result = new ArrayList<>();
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    int code = rs.getInt("exit_code");
+                    Integer exitCode = rs.wasNull() ? null : code;
+                    result.add(new PendingDeadLetter(
+                            UUID.fromString(rs.getString("job_id")),
+                            rs.getInt("attempt"),
+                            rs.getString("reason"),
+                            exitCode,
+                            getInstant(rs, "dead_lettered_at")));
+                }
+            }
+            return result;
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to find pending dead letters", ex);
+        }
+    }
+
+    @Override
+    public void removeDeadLetter(UUID jobId, int attempt) {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "DELETE FROM job_dead_letter_outbox WHERE job_id = ? AND attempt = ?")) {
+            ps.setString(1, jobId.toString());
+            ps.setInt(2, attempt);
+            ps.executeUpdate();
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to remove dead-letter outbox row for job " + jobId, ex);
+        }
+    }
+
+    @Override
+    public List<StaleActiveJob> findStaleActiveJobs(Instant updatedBefore, int limit) {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     """
+                     SELECT job_id, attempt_count, max_attempts, state, k8s_job_name, started_at, updated_at
+                     FROM job
+                     WHERE state IN (?, ?) AND COALESCE(updated_at, started_at, created_at) <= ?
+                     ORDER BY COALESCE(updated_at, started_at, created_at) ASC
+                     LIMIT ?
+                     """)) {
+            ps.setString(1, JobState.DISPATCHED.name());
+            ps.setString(2, JobState.RUNNING.name());
+            setInstant(ps, 3, updatedBefore);
+            ps.setInt(4, limit);
+            List<StaleActiveJob> result = new ArrayList<>();
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    int max = rs.getInt("max_attempts");
+                    Integer maxAttempts = rs.wasNull() ? null : max;
+                    result.add(new StaleActiveJob(
+                            UUID.fromString(rs.getString("job_id")),
+                            rs.getInt("attempt_count"),
+                            maxAttempts,
+                            JobState.valueOf(rs.getString("state")),
+                            rs.getString("k8s_job_name"),
+                            getInstant(rs, "started_at"),
+                            getInstant(rs, "updated_at")));
+                }
+            }
+            return result;
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to find stale active jobs", ex);
+        }
+    }
+
+    @Override
+    public List<PendingOutboxSubmission> findPendingOutboxSubmissions(Instant submittedBefore, int limit) {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     """
+                     SELECT o.job_id, j.file_name, j.file_path, o.submitted_at, o.schema_version, o.attempt, j.state
+                     FROM job_submission_outbox o
+                     JOIN job j ON j.job_id = o.job_id
+                     WHERE o.submitted_at <= ?
+                     ORDER BY o.submitted_at ASC, o.job_id ASC
+                     LIMIT ?
+                     """)) {
+            setInstant(ps, 1, submittedBefore);
+            ps.setInt(2, limit);
+            List<PendingOutboxSubmission> result = new ArrayList<>();
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    result.add(new PendingOutboxSubmission(
+                            UUID.fromString(rs.getString("job_id")),
+                            rs.getString("file_name"),
+                            rs.getString("file_path"),
+                            getInstant(rs, "submitted_at"),
+                            rs.getInt("schema_version"),
+                            rs.getInt("attempt"),
+                            JobState.valueOf(rs.getString("state"))));
+                }
+            }
+            return result;
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to find pending outbox submissions", ex);
+        }
+    }
+
+    @Override
+    public void removeOutboxSubmission(UUID jobId, int attempt) {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "DELETE FROM job_submission_outbox WHERE job_id = ? AND attempt = ?")) {
+            ps.setString(1, jobId.toString());
+            ps.setInt(2, attempt);
+            ps.executeUpdate();
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to remove outbox submission for job " + jobId, ex);
         }
     }
 
@@ -270,12 +580,47 @@ public final class JdbcStatusRepository implements StatusRepository {
         }
     }
 
+    private static void insertDeadLetter(
+            Connection c, UUID jobId, int attempt, String reason, Integer exitCode, Instant deadLetteredAt)
+            throws SQLException {
+        try (PreparedStatement ps = c.prepareStatement(
+                """
+                INSERT INTO job_dead_letter_outbox (job_id, attempt, reason, exit_code, dead_lettered_at)
+                VALUES (?, ?, ?, ?, ?)
+                """)) {
+            ps.setString(1, jobId.toString());
+            ps.setInt(2, attempt);
+            ps.setString(3, truncate(reason == null ? "Dead-lettered" : reason));
+            if (exitCode == null) {
+                ps.setNull(4, Types.INTEGER);
+            } else {
+                ps.setInt(4, exitCode);
+            }
+            setInstant(ps, 5, deadLetteredAt != null ? deadLetteredAt : Instant.now());
+            ps.executeUpdate();
+        }
+    }
+
+    private static String firstText(String... candidates) {
+        for (String candidate : candidates) {
+            if (candidate != null && !candidate.isBlank()) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
     private static void setInstant(PreparedStatement ps, int index, Instant value) throws SQLException {
         if (value == null) {
             ps.setNull(index, Types.TIMESTAMP);
         } else {
             ps.setTimestamp(index, Timestamp.from(value), Calendar.getInstance(TimeZone.getTimeZone("UTC")));
         }
+    }
+
+    private static Instant getInstant(ResultSet rs, String column) throws SQLException {
+        Timestamp ts = rs.getTimestamp(column, Calendar.getInstance(TimeZone.getTimeZone("UTC")));
+        return ts == null ? null : ts.toInstant();
     }
 
     private static String truncate(String text) {

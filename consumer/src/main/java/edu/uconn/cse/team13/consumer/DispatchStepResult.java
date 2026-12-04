@@ -8,7 +8,15 @@ public enum DispatchStepResult {
     IDLE,
     /** Scheduler create + DISPATCHED persistence + ack all succeeded. */
     DISPATCHED,
-    /** Broker entry could not be mapped to a valid message; left unacked. */
+    /**
+     * Broker entry could not be decoded or failed validation. It was published to the dead-letter
+     * stream, its job (if any) was marked {@code DEAD_LETTERED}, and it was acknowledged.
+     */
+    QUARANTINED,
+    /**
+     * Broker entry was invalid but quarantining it failed (dead-letter publish or MySQL update);
+     * left unacked so it is not lost. Every quarantine step is idempotent, so a retry is safe.
+     */
     INVALID_MESSAGE,
     /** Schedule or state persistence failed; left unacked. */
     DISPATCH_FAILED

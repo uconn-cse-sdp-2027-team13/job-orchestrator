@@ -15,7 +15,7 @@ public interface JobQueue {
     /** Publishes a job and returns its broker-assigned message ID. */
     String publish(JobMessage message);
 
-    /** Publishes the initial submission once per job ID and returns the same ID on retry. */
+    /** Publishes a submission once per {@code (jobId, attempt)} and returns the same ID on retry. */
     default String publishSubmission(JobMessage message) {
         throw new UnsupportedOperationException();
     }
@@ -31,6 +31,15 @@ public interface JobQueue {
 
     /** Reclaims pending entries that have been idle for at least {@code minimumIdleTime}. */
     List<QueuedJob> reclaimStale(Duration minimumIdleTime, int limit);
+
+    /**
+     * Publishes a record to the dead-letter stream (design doc 8.3) and returns its message ID.
+     * Publishing the same {@link DeadLetterRecord#dedupeKey()} again returns the first ID instead of
+     * adding a duplicate, so callers can retry safely.
+     */
+    default String publishDeadLetter(DeadLetterRecord record) {
+        throw new UnsupportedOperationException("dead-letter publishing is not supported");
+    }
 
     /** Returns {@code true} if the underlying queue broker is reachable. */
     default boolean isHealthy() {

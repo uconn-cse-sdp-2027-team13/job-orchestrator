@@ -106,6 +106,14 @@ public class ApiService {
             throw new IllegalArgumentException("recordCount must be at least 1");
         }
 
+        String trimmedFilePath = hasFilePath ? request.filePath().trim() : null;
+        String requestedFileName = (request.fileName() != null && !request.fileName().isBlank())
+                ? request.fileName().trim()
+                : null;
+        String derivedFileName = hasRecordCount
+                ? requestedFileName
+                : (requestedFileName != null ? requestedFileName : extractFileName(trimmedFilePath));
+
         UUID jobId = UUID.randomUUID();
         int attempt = 1;
         try (var context = JobLogContext.open("api", "prepare-input", jobId, attempt)) {
@@ -114,16 +122,12 @@ public class ApiService {
                 String fileName;
                 String filePath;
                 if (hasRecordCount) {
-                    fileName = (request.fileName() != null && !request.fileName().isBlank())
-                            ? request.fileName().trim()
-                            : "payments_" + jobId + ".csv";
+                    fileName = derivedFileName != null ? derivedFileName : "payments_" + jobId + ".csv";
                     filePath = "api-jobs/" + jobId + "/input.csv";
                     uploadSyntheticCsv(jobId, filePath, request.recordCount());
                 } else {
-                    filePath = request.filePath().trim();
-                    fileName = (request.fileName() != null && !request.fileName().isBlank())
-                            ? request.fileName().trim()
-                            : extractFileName(filePath);
+                    filePath = trimmedFilePath;
+                    fileName = derivedFileName;
                     requireExistingObject(filePath);
                 }
 
@@ -134,7 +138,7 @@ public class ApiService {
                 repository.createJobWithSubmission(message);
             } catch (RuntimeException ex) {
                 logger.error("Failed to prepare job submission", ex);
-                throw ex;
+                throw new SubmissionLoggedException(ex);
             }
 
             context.step("publish-submission");
@@ -151,20 +155,22 @@ public class ApiService {
     }
 
     void retryPendingSubmissions() {
-        try {
-            for (JobMessage message : repository.findPendingSubmissions(SUBMISSION_RETRY_BATCH_SIZE)) {
-                try (var ignored = JobLogContext.open("api", "retry-submission", message.jobId(), message.attempt())) {
-                    try {
-                        deliverSubmission(message);
-                    } catch (RuntimeException ex) {
-                        logger.atWarn().setCause(ex).addKeyValue("reason", ex.getMessage())
-                                .log("Retry failed for pending job submission");
-                        return;
+        try (var ignored = JobLogContext.open("api", "retry-submissions", null, null)) {
+            try {
+                for (JobMessage message : repository.findPendingSubmissions(SUBMISSION_RETRY_BATCH_SIZE)) {
+                    try (var jobContext = JobLogContext.open("api", "retry-submission", message.jobId(), message.attempt())) {
+                        try {
+                            deliverSubmission(message);
+                        } catch (RuntimeException ex) {
+                            logger.atWarn().setCause(ex).addKeyValue("reason", ex.getMessage())
+                                    .log("Retry failed for pending job submission");
+                            return;
+                        }
                     }
                 }
+            } catch (RuntimeException ex) {
+                logger.warn("Could not load pending job submissions", ex);
             }
-        } catch (RuntimeException ex) {
-            logger.warn("Could not load pending job submissions", ex);
         }
     }
 
@@ -173,7 +179,7 @@ public class ApiService {
         if (messageId == null) {
             throw new IllegalStateException("Broker returned no message ID for jobId=" + message.jobId());
         }
-        repository.removePendingSubmission(message.jobId());
+        repository.removePendingSubmission(message.jobId(), message.attempt());
         logger.atInfo().addKeyValue("messageId", messageId).log("Published job submission");
         return messageId;
     }
@@ -259,6 +265,13 @@ public class ApiService {
     private void requireConfigured() {
         if (queue == null || repository == null || storage == null) {
             throw new IllegalStateException("ApiService requires configured queue, repository, and storage");
+        }
+    }
+
+    /** Signals to {@link ApiServer} that the failure was already logged with job context. */
+    static final class SubmissionLoggedException extends IllegalStateException {
+        SubmissionLoggedException(Throwable cause) {
+            super(cause.getMessage(), cause);
         }
     }
 }

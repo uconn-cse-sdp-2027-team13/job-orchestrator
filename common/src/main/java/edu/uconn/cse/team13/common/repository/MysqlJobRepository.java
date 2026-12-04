@@ -18,7 +18,9 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -109,10 +111,12 @@ public final class MysqlJobRepository implements JobRepository {
                      SELECT o.job_id, o.submitted_at, o.schema_version, o.attempt, j.file_name, j.file_path
                      FROM job_submission_outbox o
                      JOIN job j ON j.job_id = o.job_id
+                     WHERE o.attempt = 1 AND j.state = ?
                      ORDER BY o.submitted_at, o.job_id
                      LIMIT ?
                      """)) {
-            statement.setInt(1, limit);
+            statement.setString(1, JobState.QUEUED.name());
+            statement.setInt(2, limit);
             try (ResultSet rs = statement.executeQuery()) {
                 List<JobMessage> submissions = new ArrayList<>();
                 while (rs.next()) {
@@ -133,13 +137,20 @@ public final class MysqlJobRepository implements JobRepository {
 
     @Override
     public void removePendingSubmission(UUID jobId) {
+        removePendingSubmission(jobId, 1);
+    }
+
+    @Override
+    public void removePendingSubmission(UUID jobId, int attempt) {
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(
-                     "DELETE FROM job_submission_outbox WHERE job_id = ?")) {
+                     "DELETE FROM job_submission_outbox WHERE job_id = ? AND attempt = ?")) {
             statement.setString(1, jobId.toString());
+            statement.setInt(2, attempt);
             statement.executeUpdate();
         } catch (SQLException ex) {
-            throw new IllegalStateException("Failed to remove submission for jobId=" + jobId, ex);
+            throw new IllegalStateException(
+                    "Failed to remove submission for jobId=" + jobId + " attempt=" + attempt, ex);
         }
     }
 
@@ -196,6 +207,30 @@ public final class MysqlJobRepository implements JobRepository {
     }
 
     @Override
+    public boolean markDeadLettered(UUID jobId, String reason) {
+        Objects.requireNonNull(jobId, "jobId must not be null");
+        Objects.requireNonNull(reason, "reason must not be null");
+
+        String id = jobId.toString();
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement update = connection.prepareStatement(
+                     """
+                     UPDATE job
+                     SET state = ?, last_error = ?, finished_at = CURRENT_TIMESTAMP(3),
+                         updated_at = CURRENT_TIMESTAMP(3)
+                     WHERE job_id = ? AND state = ?
+                     """)) {
+            update.setString(1, JobState.DEAD_LETTERED.name());
+            update.setString(2, reason);
+            update.setString(3, id);
+            update.setString(4, JobState.QUEUED.name());
+            return update.executeUpdate() == 1;
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to mark job DEAD_LETTERED: " + id, ex);
+        }
+    }
+
+    @Override
     public int countActiveJobs() {
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(
@@ -212,6 +247,25 @@ public final class MysqlJobRepository implements JobRepository {
             }
         } catch (SQLException ex) {
             throw new IllegalStateException("Failed to count active jobs", ex);
+        }
+    }
+
+    @Override
+    public Map<JobState, Long> countJobsByState() {
+        var counts = new EnumMap<JobState, Long>(JobState.class);
+        for (JobState state : JobState.values()) {
+            counts.put(state, 0L);
+        }
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     "SELECT state, COUNT(*) FROM job GROUP BY state");
+             ResultSet rs = statement.executeQuery()) {
+            while (rs.next()) {
+                counts.put(JobState.valueOf(rs.getString(1)), rs.getLong(2));
+            }
+            return counts;
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to count jobs by state", ex);
         }
     }
 

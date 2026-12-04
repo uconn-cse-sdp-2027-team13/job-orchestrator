@@ -45,8 +45,12 @@ public record RetryPolicy(
         if (!retriable) {
             return Decision.DEAD_LETTER;
         }
-        int max = jobMaxAttempts != null && jobMaxAttempts >= 1 ? jobMaxAttempts : defaultMaxAttempts;
-        return attempt < max ? Decision.RETRY : Decision.DEAD_LETTER;
+        return attempt < maxAttempts(jobMaxAttempts) ? Decision.RETRY : Decision.DEAD_LETTER;
+    }
+
+    /** The attempt limit that applies: {@code job.max_attempts} when set, otherwise the default. */
+    public int maxAttempts(Integer jobMaxAttempts) {
+        return jobMaxAttempts != null && jobMaxAttempts >= 1 ? jobMaxAttempts : defaultMaxAttempts;
     }
 
     /** Delay before the next attempt after {@code failedAttempt} failed. */

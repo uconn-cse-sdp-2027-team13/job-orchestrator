@@ -10,6 +10,7 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -24,7 +25,8 @@ import java.util.Optional;
  *       is DISPATCHED or RUNNING. Anything else is a replay or a late event and changes nothing.
  *   <li>Running moves DISPATCHED to RUNNING. Succeeded moves to SUCCEEDED. Failed (or a pod deleted
  *       before finishing) moves to RETRY_WAIT while attempts remain and the failure is retriable,
- *       otherwise to DEAD_LETTERED, so no job is left silently stuck.
+ *       otherwise to DEAD_LETTERED, so no job is left silently stuck. A DEAD_LETTERED job is then
+ *       published to the dead-letter stream with its failure cause (design doc 8.3).
  *   <li>Closing an attempt writes one job_attempt row, once (append-only, doc 6.5).
  * </ul>
  *
@@ -38,16 +40,28 @@ public final class PodEventProcessor {
     private final RetryPolicy retryPolicy;
     private final ExitCodePolicy exitCodePolicy;
     private final Clock clock;
+    private final DeadLetterPublisher deadLetterPublisher;
 
     public PodEventProcessor(
             StatusRepository repository,
             RetryPolicy retryPolicy,
             ExitCodePolicy exitCodePolicy,
             Clock clock) {
+        this(repository, retryPolicy, exitCodePolicy, clock, DeadLetterPublisher.none());
+    }
+
+    public PodEventProcessor(
+            StatusRepository repository,
+            RetryPolicy retryPolicy,
+            ExitCodePolicy exitCodePolicy,
+            Clock clock,
+            DeadLetterPublisher deadLetterPublisher) {
         this.repository = Objects.requireNonNull(repository, "repository must not be null");
         this.retryPolicy = Objects.requireNonNull(retryPolicy, "retryPolicy must not be null");
         this.exitCodePolicy = Objects.requireNonNull(exitCodePolicy, "exitCodePolicy must not be null");
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
+        this.deadLetterPublisher =
+                Objects.requireNonNull(deadLetterPublisher, "deadLetterPublisher must not be null");
     }
 
     /**
@@ -80,8 +94,11 @@ public final class PodEventProcessor {
         boolean recorded = repository.recordPodEventIfChanged(new PodEventRecord(
                 pod.jobId(), pod.podName(), type, pod.phase(), describe(pod), clock.instant()));
         if (recorded) {
-            logger.info("pod_event jobId={} attempt={} pod={} phase={} type={}",
-                    pod.jobId(), pod.attempt(), pod.podName(), pod.phase(), type);
+            logger.atInfo()
+                    .addKeyValue("podName", pod.podName())
+                    .addKeyValue("podPhase", pod.phase())
+                    .addKeyValue("eventType", type)
+                    .log("Recorded pod event");
         }
 
         if (pod.attempt() != job.attemptCount()) {
@@ -110,7 +127,10 @@ public final class PodEventProcessor {
         }
         Instant startedAt = pod.startedAt() != null ? pod.startedAt() : clock.instant();
         if (repository.markRunning(job.jobId(), job.attemptCount(), startedAt)) {
-            logger.info("job {} attempt {} -> RUNNING", job.jobId(), job.attemptCount());
+            logger.atInfo()
+                    .addKeyValue("podName", pod.podName())
+                    .addKeyValue("nextState", JobState.RUNNING)
+                    .log("Job attempt is running");
             return Optional.of(JobState.RUNNING);
         }
         return Optional.empty();
@@ -147,11 +167,20 @@ public final class PodEventProcessor {
                 ? JobState.RETRY_WAIT
                 : JobState.DEAD_LETTERED;
         String lastError = detail == null || detail.isBlank() ? reason : reason + ": " + detail;
+        Instant retryAt = next == JobState.RETRY_WAIT
+                ? clock.instant().plus(retryPolicy.backoff(job.attemptCount())).truncatedTo(ChronoUnit.MILLIS)
+                : null;
+        String deadLetterReason = next != JobState.DEAD_LETTERED
+                ? null
+                : retriable
+                        ? DeadLetterPublisher.attemptsExhaustedReason(
+                                job.attemptCount(), retryPolicy.maxAttempts(job.maxAttempts()), lastError)
+                        : DeadLetterPublisher.nonRetriableReason(exitCode, lastError);
 
         AttemptOutcome outcome = new AttemptOutcome(
                 job.jobId(), job.attemptCount(), next,
                 pod.podName(), pod.nodeName(), pod.startedAt(), endedAt(pod),
-                exitCode, reason, lastError);
+                exitCode, reason, lastError, retryAt, deadLetterReason);
         if (!repository.completeAttempt(outcome)) {
             return Optional.empty();
         }
@@ -163,10 +192,14 @@ public final class PodEventProcessor {
                 .addKeyValue("exitCode", exitCode)
                 .addKeyValue("nextState", next);
         if (next == JobState.RETRY_WAIT) {
-            event.addKeyValue("retryDelayMs", retryPolicy.backoff(job.attemptCount()).toMillis())
+            event.addKeyValue("retryAt", retryAt)
+                    .addKeyValue("retryDelayMs", retryPolicy.backoff(job.attemptCount()).toMillis())
                     .log("Job attempt failed and is eligible for retry");
         } else {
-            event.log("Job attempt failed and was dead-lettered");
+            event.addKeyValue("deadLetterReason", deadLetterReason)
+                    .log("Job attempt failed and was dead-lettered");
+            deadLetterPublisher.publish(
+                    job.jobId(), job.attemptCount(), deadLetterReason, exitCode, outcome.endedAt());
         }
         return Optional.of(next);
     }

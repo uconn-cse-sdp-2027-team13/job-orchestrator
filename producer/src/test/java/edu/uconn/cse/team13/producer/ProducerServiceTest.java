@@ -7,6 +7,7 @@ import edu.uconn.cse.team13.common.queue.QueuedJob;
 import edu.uconn.cse.team13.common.repository.JobRepository;
 import edu.uconn.cse.team13.producer.generator.CsvDataGenerator;
 import org.junit.jupiter.api.Test;
+import org.slf4j.MDC;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -17,6 +18,7 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -106,6 +108,49 @@ class ProducerServiceTest {
 
         // Queue called
         assertEquals(result, publishedMessage.get());
+    }
+
+    @Test
+    void produceAndPublishPropagatesAndRestoresMdcAcrossSteps() {
+        UUID jobId = UUID.randomUUID();
+        List<Map<String, String>> mdcSnapshots = new ArrayList<>();
+        ProducerService service = new ProducerService(
+                new FakeJobQueue() {
+                    @Override
+                    public String publish(JobMessage message) {
+                        mdcSnapshots.add(MDC.getCopyOfContextMap());
+                        return "1-0";
+                    }
+                },
+                new FakeJobRepository() {
+                    @Override
+                    public void createJob(UUID id, String fileName, String filePath) {
+                        mdcSnapshots.add(MDC.getCopyOfContextMap());
+                    }
+                },
+                new CsvDataGenerator(),
+                new InMemoryStorageClient() {
+                    @Override
+                    public void write(String path, InputStream content) throws IOException {
+                        mdcSnapshots.add(MDC.getCopyOfContextMap());
+                        super.write(path, content);
+                    }
+                },
+                fixedClock);
+
+        MDC.clear();
+        service.produceAndPublishSyntheticJob(jobId, "mdc.csv", 2);
+
+        assertEquals(3, mdcSnapshots.size());
+        assertEquals("generate-and-upload", mdcSnapshots.get(0).get("step"));
+        assertEquals("create-job", mdcSnapshots.get(1).get("step"));
+        assertEquals("publish-job", mdcSnapshots.get(2).get("step"));
+        for (Map<String, String> snapshot : mdcSnapshots) {
+            assertEquals("producer", snapshot.get("component"));
+            assertEquals(jobId.toString(), snapshot.get("jobId"));
+            assertEquals("1", snapshot.get("attempt"));
+        }
+        assertEquals(null, MDC.getCopyOfContextMap());
     }
 
     @Test

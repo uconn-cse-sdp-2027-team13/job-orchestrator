@@ -32,6 +32,13 @@ class StatusTrackerConfigTest {
         assertEquals(Duration.ofSeconds(60), config.retryPolicy().initialDelay());
         assertEquals(Duration.ofSeconds(2), config.minBackoff());
         assertEquals(Duration.ofSeconds(60), config.maxBackoff());
+        assertEquals("redis://localhost:6379", config.redisUri());
+        assertEquals("jobs:stream", config.streamKey());
+        assertEquals("orchestrator-consumers", config.consumerGroup());
+        assertEquals("status-tracker-1", config.consumerName());
+        assertEquals(Duration.ofSeconds(5), config.janitorInterval());
+        assertEquals(Duration.ofSeconds(120), config.orphanGracePeriod());
+        assertEquals(Duration.ofSeconds(10), config.outboxGracePeriod());
     }
 
     @Test
@@ -92,5 +99,62 @@ class StatusTrackerConfigTest {
 
         assertThrows(IllegalArgumentException.class, () -> StatusTrackerConfig.fromEnv(env));
     }
-}
 
+    @Test
+    void fromEnvWithRedisAndJanitorOverrides() {
+        Map<String, String> env = Map.ofEntries(
+                Map.entry("JDBC_URL", "jdbc:mysql://localhost:3306/app"),
+                Map.entry("DB_USER", "app"),
+                Map.entry("DB_PASSWORD", "secret"),
+                Map.entry("REDIS_HOST", "redis.internal"),
+                Map.entry("REDIS_PORT", "6380"),
+                Map.entry("REDIS_STREAM", "custom:stream"),
+                Map.entry("REDIS_GROUP", "custom-group"),
+                Map.entry("REDIS_CONSUMER_NAME", "tracker-pod-1"),
+                Map.entry("JANITOR_INTERVAL_SECONDS", "15"),
+                Map.entry("ORPHAN_GRACE_SECONDS", "300"),
+                Map.entry("OUTBOX_GRACE_SECONDS", "20"));
+
+        StatusTrackerConfig config = StatusTrackerConfig.fromEnv(env);
+
+        assertEquals("redis://redis.internal:6380", config.redisUri());
+        assertEquals("custom:stream", config.streamKey());
+        assertEquals("custom-group", config.consumerGroup());
+        assertEquals("tracker-pod-1", config.consumerName());
+        assertEquals(Duration.ofSeconds(15), config.janitorInterval());
+        assertEquals(Duration.ofSeconds(300), config.orphanGracePeriod());
+        assertEquals(Duration.ofSeconds(20), config.outboxGracePeriod());
+    }
+
+    @Test
+    void fromEnvInvalidJanitorDurationsThrow() {
+        assertThrows(IllegalArgumentException.class, () -> StatusTrackerConfig.fromEnv(Map.of(
+                "JDBC_URL", "jdbc:mysql://localhost:3306/app",
+                "DB_USER", "app",
+                "DB_PASSWORD", "secret",
+                "JANITOR_INTERVAL_SECONDS", "0")));
+        assertThrows(IllegalArgumentException.class, () -> StatusTrackerConfig.fromEnv(Map.of(
+                "JDBC_URL", "jdbc:mysql://localhost:3306/app",
+                "DB_USER", "app",
+                "DB_PASSWORD", "secret",
+                "ORPHAN_GRACE_SECONDS", "-1")));
+        assertThrows(IllegalArgumentException.class, () -> StatusTrackerConfig.fromEnv(Map.of(
+                "JDBC_URL", "jdbc:mysql://localhost:3306/app",
+                "DB_USER", "app",
+                "DB_PASSWORD", "secret",
+                "OUTBOX_GRACE_SECONDS", "-5")));
+    }
+
+    @Test
+    void fromEnvReadsDeadLetterStream() {
+        Map<String, String> base = Map.of(
+                "JDBC_URL", "jdbc:mysql://localhost:3306/app",
+                "DB_USER", "app",
+                "DB_PASSWORD", "secret");
+        assertEquals("jobs:dlq", StatusTrackerConfig.fromEnv(base).deadLetterStreamKey());
+
+        Map<String, String> custom = new java.util.HashMap<>(base);
+        custom.put("REDIS_DLQ_STREAM", " team13:dlq ");
+        assertEquals("team13:dlq", StatusTrackerConfig.fromEnv(custom).deadLetterStreamKey());
+    }
+}

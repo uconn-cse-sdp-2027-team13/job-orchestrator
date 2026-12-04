@@ -56,7 +56,26 @@ class JdbcStatusRepositoryTest {
                         started_at DATETIME(3),
                         finished_at DATETIME(3),
                         updated_at DATETIME(3),
+                        retry_at DATETIME(3),
                         last_error TEXT
+                    )""");
+            s.execute("""
+                    CREATE TABLE job_submission_outbox (
+                        job_id VARCHAR(36) PRIMARY KEY,
+                        submitted_at DATETIME(6) NOT NULL,
+                        schema_version INT NOT NULL,
+                        attempt INT NOT NULL,
+                        CONSTRAINT fk_submission_job FOREIGN KEY (job_id) REFERENCES job(job_id)
+                    )""");
+            s.execute("""
+                    CREATE TABLE job_dead_letter_outbox (
+                        job_id VARCHAR(36) NOT NULL,
+                        attempt INT UNSIGNED NOT NULL,
+                        reason TEXT NOT NULL,
+                        exit_code INT,
+                        dead_lettered_at DATETIME(3) NOT NULL,
+                        PRIMARY KEY (job_id, attempt),
+                        CONSTRAINT fk_dead_letter_job FOREIGN KEY (job_id) REFERENCES job(job_id)
                     )""");
             s.execute("""
                     CREATE TABLE job_attempt (
@@ -233,6 +252,134 @@ class JdbcStatusRepositoryTest {
         insertJob(UUID.randomUUID(), JobState.RETRY_WAIT, 1, 3);
 
         assertEquals(2, repository.findActiveAttempts().size());
+    }
+
+    @Test
+    void completeAttemptPersistsRetryAtAndJanitorRequeuesDueRetry() throws SQLException {
+        insertJob(jobId, JobState.RUNNING, 1, 3);
+        Instant retryAt = T1.plusSeconds(60);
+
+        assertTrue(repository.completeAttempt(new AttemptOutcome(
+                jobId, 1, JobState.RETRY_WAIT, "pod-a", "node-1", T0, T1, 10, "Transient", "Transient: retry", retryAt)));
+        assertNotNull(readString("retry_at"));
+        assertTrue(repository.findDueRetries(T1.plusSeconds(30), 10).isEmpty());
+
+        var due = repository.findDueRetries(retryAt, 10);
+        assertEquals(1, due.size());
+        assertEquals(jobId, due.get(0).jobId());
+        assertEquals(1, due.get(0).attemptCount());
+
+        assertTrue(repository.requeueRetry(jobId, 1, 2, retryAt));
+        assertFalse(repository.requeueRetry(jobId, 1, 2, retryAt));
+
+        JobRecord updated = repository.findJob(jobId).orElseThrow();
+        assertEquals(JobState.QUEUED, updated.state());
+        assertEquals(2, updated.attemptCount());
+        assertNull(readString("retry_at"));
+        assertEquals(1, count("job_submission_outbox"));
+
+        repository.removeOutboxSubmission(jobId, 2);
+        assertEquals(0, count("job_submission_outbox"));
+    }
+
+    @Test
+    void completeOrphanedAttemptRequiresExactStateAndUpdatedAt() throws SQLException {
+        insertJob(jobId, JobState.DISPATCHED, 1, 3);
+        // updated_at is NULL on initial insert
+        AttemptOutcome wrongState = new AttemptOutcome(
+                jobId, 1, JobState.RETRY_WAIT, "k8s-1", null, T0, T1, null, "OrphanedAttempt", "missing", T1);
+        assertFalse(repository.completeOrphanedAttempt(wrongState, JobState.RUNNING, null));
+        assertFalse(repository.completeOrphanedAttempt(wrongState, JobState.DISPATCHED, T0));
+
+        // Matches state=DISPATCHED and updated_at=NULL
+        assertTrue(repository.completeOrphanedAttempt(wrongState, JobState.DISPATCHED, null));
+        assertEquals("RETRY_WAIT", readString("state"));
+        assertEquals(1, count("job_attempt"));
+
+        // Non-null updated_at mismatch vs match
+        UUID secondId = UUID.randomUUID();
+        insertJob(secondId, JobState.RUNNING, 1, 3);
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement("UPDATE job SET updated_at = ? WHERE job_id = ?")) {
+            ps.setTimestamp(1, java.sql.Timestamp.from(T0), java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")));
+            ps.setString(2, secondId.toString());
+            ps.executeUpdate();
+        }
+        AttemptOutcome secondOutcome = new AttemptOutcome(
+                secondId, 1, JobState.DEAD_LETTERED, "k8s-2", null, T0, T1, null, "OrphanedAttempt", "missing", null);
+        assertFalse(repository.completeOrphanedAttempt(secondOutcome, JobState.RUNNING, null));
+        assertFalse(repository.completeOrphanedAttempt(secondOutcome, JobState.RUNNING, T1));
+        assertTrue(repository.completeOrphanedAttempt(secondOutcome, JobState.RUNNING, T0));
+        assertEquals(2, count("job_attempt"));
+    }
+
+    @Test
+    void deadLetteredCompletionWritesAnOutboxRowInTheSameTransaction() throws SQLException {
+        insertJob(jobId, JobState.RUNNING, 1, 3);
+
+        assertTrue(repository.completeAttempt(new AttemptOutcome(
+                jobId, 1, JobState.DEAD_LETTERED, "pod-a", "node-1", T0, T1, 20,
+                "Error", "Error: bad input", null, "Non-retriable failure (exitCode=20): Error: bad input")));
+        assertFalse(repository.completeAttempt(new AttemptOutcome(
+                jobId, 1, JobState.DEAD_LETTERED, "pod-a", "node-1", T0, T1, 20,
+                "Error", "Error: bad input", null, "Non-retriable failure (exitCode=20): Error: bad input")));
+
+        assertEquals("DEAD_LETTERED", readString("state"));
+        assertEquals(1, count("job_dead_letter_outbox"));
+        assertTrue(repository.findPendingDeadLetters(T1.minusMillis(1), 10).isEmpty());
+        var pending = repository.findPendingDeadLetters(T1, 10);
+        assertEquals(1, pending.size());
+        assertEquals(jobId, pending.get(0).jobId());
+        assertEquals(1, pending.get(0).attempt());
+        assertEquals(20, pending.get(0).exitCode());
+        assertEquals(T1, pending.get(0).deadLetteredAt());
+        assertEquals("Non-retriable failure (exitCode=20): Error: bad input", pending.get(0).reason());
+
+        repository.removeDeadLetter(jobId, 1);
+        assertEquals(0, count("job_dead_letter_outbox"));
+    }
+
+    @Test
+    void retryWaitAndSucceededCompletionsWriteNoDeadLetterOutboxRow() throws SQLException {
+        UUID other = UUID.randomUUID();
+        insertJob(jobId, JobState.RUNNING, 1, 3);
+        insertJob(other, JobState.RUNNING, 1, 3);
+
+        assertTrue(repository.completeAttempt(new AttemptOutcome(
+                jobId, 1, JobState.RETRY_WAIT, "pod-a", null, T0, T1, 1, "Error", "Error", T1)));
+        assertTrue(repository.completeAttempt(new AttemptOutcome(
+                other, 1, JobState.SUCCEEDED, "pod-b", null, T0, T1, 0, null, null)));
+
+        assertEquals(0, count("job_dead_letter_outbox"));
+    }
+
+    @Test
+    void markDeadLetteredFromRetryWaitWritesAnOutboxRowWithoutExitCode() throws SQLException {
+        insertJob(jobId, JobState.RETRY_WAIT, 3, 3);
+
+        assertTrue(repository.markDeadLetteredFromRetryWait(
+                jobId, 3, T1, "OOMKilled", "Attempts exhausted (3 of 3): OOMKilled"));
+        assertFalse(repository.markDeadLetteredFromRetryWait(
+                jobId, 3, T1, "OOMKilled", "Attempts exhausted (3 of 3): OOMKilled"));
+
+        var pending = repository.findPendingDeadLetters(T1, 10);
+        assertEquals(1, pending.size());
+        assertEquals(3, pending.get(0).attempt());
+        assertNull(pending.get(0).exitCode());
+        assertEquals("Attempts exhausted (3 of 3): OOMKilled", pending.get(0).reason());
+        assertEquals("OOMKilled", readString("last_error"));
+    }
+
+    @Test
+    void deadLetteredCompletionDefaultsNullEndedAtForOutboxNotNullConstraint() throws SQLException {
+        insertJob(jobId, JobState.RUNNING, 1, 3);
+
+        assertTrue(repository.completeAttempt(new AttemptOutcome(
+                jobId, 1, JobState.DEAD_LETTERED, "pod-a", null, T0, null, 20, "Error", "Error", null)));
+
+        var pending = repository.findPendingDeadLetters(Instant.now().plusSeconds(5), 10);
+        assertEquals(1, pending.size());
+        assertNotNull(pending.get(0).deadLetteredAt());
     }
 
     private PodEventRecord event(PodEventType type, PodPhase phase) {

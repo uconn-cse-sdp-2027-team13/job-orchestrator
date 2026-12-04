@@ -1,5 +1,6 @@
 package edu.uconn.cse.team13.statustracker;
 
+import edu.uconn.cse.team13.common.logging.JobLogContext;
 import edu.uconn.cse.team13.statustracker.PodSource.ChangeType;
 import edu.uconn.cse.team13.statustracker.PodSource.PodChange;
 import edu.uconn.cse.team13.statustracker.PodSource.PodWatch;
@@ -87,38 +88,40 @@ public final class StatusTrackerService implements AutoCloseable {
     }
 
     private void runLoop() {
-        Duration backoff = minBackoff;
-        while (!stopped) {
-            PodWatch watch = null;
-            try {
-                Reconciler.Result result = reconciler.reconcile();
-                backoff = minBackoff;
-                restartSignal.clear();
-                watch = podSource.watch(result.resourceVersion(), new Listener());
-                logger.info("Watching pods from resourceVersion {}", result.resourceVersion());
-                restartSignal.take();
-            } catch (InterruptedException ex) {
-                Thread.currentThread().interrupt();
-                break;
-            } catch (RuntimeException ex) {
-                logger.error("Tracker cycle failed; retrying in {}", backoff, ex);
-            } finally {
-                if (watch != null) {
-                    closeQuietly(watch);
+        try (var ignored = JobLogContext.open("status-tracker", "watch-pods", null, null)) {
+            Duration backoff = minBackoff;
+            while (!stopped) {
+                PodWatch watch = null;
+                try {
+                    Reconciler.Result result = reconciler.reconcile();
+                    backoff = minBackoff;
+                    restartSignal.clear();
+                    watch = podSource.watch(result.resourceVersion(), new Listener());
+                    logger.info("Watching pods from resourceVersion {}", result.resourceVersion());
+                    restartSignal.take();
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    break;
+                } catch (RuntimeException ex) {
+                    logger.error("Tracker cycle failed; retrying in {}", backoff, ex);
+                } finally {
+                    if (watch != null) {
+                        closeQuietly(watch);
+                    }
                 }
+                if (stopped) {
+                    break;
+                }
+                try {
+                    Thread.sleep(backoff.toMillis());
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                backoff = backoff.multipliedBy(2).compareTo(maxBackoff) > 0 ? maxBackoff : backoff.multipliedBy(2);
             }
-            if (stopped) {
-                break;
-            }
-            try {
-                Thread.sleep(backoff.toMillis());
-            } catch (InterruptedException ex) {
-                Thread.currentThread().interrupt();
-                break;
-            }
-            backoff = backoff.multipliedBy(2).compareTo(maxBackoff) > 0 ? maxBackoff : backoff.multipliedBy(2);
+            logger.info("Status tracker stopped");
         }
-        logger.info("Status tracker stopped");
     }
 
     private static void closeQuietly(PodWatch watch) {
@@ -133,27 +136,35 @@ public final class StatusTrackerService implements AutoCloseable {
 
         @Override
         public void onChange(PodChange change) {
-            try {
-                PodEventType type = change.type() == ChangeType.DELETED
-                        ? PodEventType.DELETED
-                        : PodEventType.OBSERVED;
-                processor.handle(change.pod(), type);
-            } catch (RuntimeException ex) {
-                logger.info("Re-listing pods after event processing failed");
-                restartSignal.offer(this);
+            try (var ignored = JobLogContext.open("status-tracker", "handle-pod-event", null, null)) {
+                try {
+                    if (change == null || change.pod() == null) {
+                        logger.warn("Ignoring pod watch event with missing pod payload");
+                        return;
+                    }
+                    PodEventType type = change.type() == ChangeType.DELETED
+                            ? PodEventType.DELETED
+                            : PodEventType.OBSERVED;
+                    processor.handle(change.pod(), type);
+                } catch (RuntimeException ex) {
+                    logger.warn("Re-listing pods after event processing failed", ex);
+                    restartSignal.offer(this);
+                }
             }
         }
 
         @Override
         public void onClosed(Throwable cause) {
-            if (!stopped) {
-                if (cause != null) {
-                    logger.warn("Pod watch closed; re-listing", cause);
-                } else {
-                    logger.info("Pod watch closed; re-listing");
+            try (var ignored = JobLogContext.open("status-tracker", "watch-pods", null, null)) {
+                if (!stopped) {
+                    if (cause != null) {
+                        logger.warn("Pod watch closed; re-listing", cause);
+                    } else {
+                        logger.info("Pod watch closed; re-listing");
+                    }
                 }
+                restartSignal.offer(this);
             }
-            restartSignal.offer(this);
         }
     }
 }
