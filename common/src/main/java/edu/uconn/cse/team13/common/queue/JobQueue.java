@@ -32,6 +32,15 @@ public interface JobQueue {
     /** Reclaims pending entries that have been idle for at least {@code minimumIdleTime}. */
     List<QueuedJob> reclaimStale(Duration minimumIdleTime, int limit);
 
+    /**
+     * Publishes a record to the dead-letter stream (design doc 8.3) and returns its message ID.
+     * Publishing the same {@link DeadLetterRecord#dedupeKey()} again returns the first ID instead of
+     * adding a duplicate, so callers can retry safely.
+     */
+    default String publishDeadLetter(DeadLetterRecord record) {
+        throw new UnsupportedOperationException("dead-letter publishing is not supported");
+    }
+
     /** Returns {@code true} if the underlying queue broker is reachable. */
     default boolean isHealthy() {
         return true;

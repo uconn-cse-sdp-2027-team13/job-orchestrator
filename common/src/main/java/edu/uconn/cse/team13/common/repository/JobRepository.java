@@ -52,6 +52,17 @@ public interface JobRepository {
     void markDispatched(UUID jobId, int attempt, String kubernetesJobName);
 
     /**
+     * Records {@code QUEUED -> DEAD_LETTERED} for a job whose queue message was quarantined because
+     * it could not be validated, saving {@code reason} as {@code last_error}. Only a {@code QUEUED}
+     * job moves, so a stale or duplicate message cannot overwrite a job that already progressed.
+     *
+     * @return {@code true} if the job moved, {@code false} if no {@code QUEUED} row exists for it
+     */
+    default boolean markDeadLettered(UUID jobId, String reason) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
      * Jobs that consume concurrency slots ({@code DISPATCHED} + {@code RUNNING}).
      * Stand-in for active pods until a cluster client exists.
      */

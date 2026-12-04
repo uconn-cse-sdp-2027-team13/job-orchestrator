@@ -18,6 +18,11 @@ public interface StatusRepository {
 
     Optional<JobRecord> findJob(UUID jobId);
 
+    /** The job's input file name and path, used to fill in a dead-letter record. */
+    default Optional<JobFile> findJobFile(UUID jobId) {
+        return Optional.empty();
+    }
+
     /**
      * Appends a pod_event row unless it repeats what the last row for this pod already says.
      *
@@ -92,6 +97,9 @@ public interface StatusRepository {
      * @param maxAttempts value of {@code job.max_attempts}, or {@code null} if unset
      */
     record JobRecord(UUID jobId, JobState state, int attemptCount, Integer maxAttempts) {
+    }
+
+    record JobFile(String fileName, String filePath) {
     }
 
     record ActiveAttempt(UUID jobId, int attempt, JobState state) {

@@ -41,6 +41,7 @@ class MysqlJobRepositoryTest {
                         attempt_count INT NOT NULL,
                         k8s_job_name VARCHAR(253),
                         last_error CLOB,
+                        finished_at TIMESTAMP,
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
@@ -156,6 +157,30 @@ class MysqlJobRepositoryTest {
             assertEquals(2, rs.getInt("attempt"));
             assertFalse(rs.next());
         }
+    }
+
+    @Test
+    void markDeadLetteredMovesQueuedJobAndRecordsReason() throws SQLException {
+        UUID jobId = UUID.randomUUID();
+        insertJob(jobId, JobState.QUEUED, 1, null);
+
+        assertTrue(repository.markDeadLettered(jobId, "unsupported schemaVersion: 2"));
+
+        assertEquals(JobState.DEAD_LETTERED.name(), readState(jobId));
+        assertEquals("unsupported schemaVersion: 2", readString(jobId, "last_error"));
+        assertTrue(readString(jobId, "finished_at") != null, "finished_at must be set");
+    }
+
+    @Test
+    void markDeadLetteredLeavesProgressedOrMissingJobsAlone() throws SQLException {
+        UUID running = UUID.randomUUID();
+        insertJob(running, JobState.RUNNING, 1, "k8s-job-1");
+
+        assertFalse(repository.markDeadLettered(running, "stale duplicate message"));
+        assertFalse(repository.markDeadLettered(UUID.randomUUID(), "no such job"));
+
+        assertEquals(JobState.RUNNING.name(), readState(running));
+        assertEquals(null, readString(running, "last_error"));
     }
 
     private void insertJob(UUID jobId, JobState state, int attempt, String k8sName)

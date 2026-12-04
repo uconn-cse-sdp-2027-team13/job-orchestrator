@@ -49,6 +49,13 @@
             <scope>test</scope>
         </dependency>
 
+        <dependency>
+            <groupId>edu.uconn.cse.team13</groupId>
+            <artifactId>common</artifactId>
+            <type>test-jar</type>
+            <scope>test</scope>
+        </dependency>
+
         <!-- In-memory DB for JdbcStatusRepositoryTest -->
         <dependency>
             <groupId>com.h2database</groupId>

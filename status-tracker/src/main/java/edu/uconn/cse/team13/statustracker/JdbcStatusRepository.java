@@ -76,6 +76,23 @@ public final class JdbcStatusRepository implements StatusRepository {
     }
 
     @Override
+    public Optional<JobFile> findJobFile(UUID jobId) {
+        try (Connection c = dataSource.getConnection();
+             PreparedStatement ps = c.prepareStatement(
+                     "SELECT file_name, file_path FROM job WHERE job_id = ?")) {
+            ps.setString(1, jobId.toString());
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return Optional.empty();
+                }
+                return Optional.of(new JobFile(rs.getString("file_name"), rs.getString("file_path")));
+            }
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to read file for job " + jobId, ex);
+        }
+    }
+
+    @Override
     public boolean recordPodEventIfChanged(PodEventRecord event) {
         try (Connection c = dataSource.getConnection()) {
             c.setAutoCommit(false);

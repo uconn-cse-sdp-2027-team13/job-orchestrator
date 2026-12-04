@@ -1,8 +1,6 @@
 package edu.uconn.cse.team13.common.queue;
 
 import edu.uconn.cse.team13.common.model.JobMessage;
-import edu.uconn.cse.team13.common.queue.JobQueue;
-import edu.uconn.cse.team13.common.queue.QueuedJob;
 import io.lettuce.core.Consumer;
 import io.lettuce.core.RedisBusyException;
 import io.lettuce.core.RedisClient;
@@ -31,8 +29,10 @@ public final class RedisJobQueue implements JobQueue, AutoCloseable {
 
     private static final Logger logger = LoggerFactory.getLogger(RedisJobQueue.class);
 
-    // Keep the receipt so replay after a lost Redis reply or failed SQL cleanup uses the same entry.
-    private static final String PUBLISH_SUBMISSION = """
+    // Publish-once: keep the receipt so a replay after a lost Redis reply or a failed follow-up step
+    // (SQL cleanup, XACK) returns the same entry instead of adding a duplicate.
+    // KEYS[1] = stream, KEYS[2] = receipt hash, ARGV[1] = dedupe key, ARGV[2..] = field/value pairs.
+    private static final String PUBLISH_ONCE = """
             local receipt = redis.call('HGET', KEYS[2], ARGV[1])
             if receipt then
                 return receipt
@@ -83,8 +83,22 @@ public final class RedisJobQueue implements JobQueue, AutoCloseable {
             args.add(value);
         });
         String streamKey = config.streamKey();
-        return redis.eval(PUBLISH_SUBMISSION, ScriptOutputType.VALUE,
+        return redis.eval(PUBLISH_ONCE, ScriptOutputType.VALUE,
                 new String[]{streamKey, streamKey + ":submission-receipts"}, args.toArray(String[]::new));
+    }
+
+    @Override
+    public String publishDeadLetter(DeadLetterRecord record) {
+        Objects.requireNonNull(record, "record must not be null");
+        List<String> args = new ArrayList<>();
+        args.add(record.dedupeKey());
+        record.toFields().forEach((field, value) -> {
+            args.add(field);
+            args.add(value);
+        });
+        String deadLetterKey = config.deadLetterStreamKey();
+        return redis.eval(PUBLISH_ONCE, ScriptOutputType.VALUE,
+                new String[]{deadLetterKey, deadLetterKey + ":receipts"}, args.toArray(String[]::new));
     }
 
     @Override
@@ -190,6 +204,7 @@ public final class RedisJobQueue implements JobQueue, AutoCloseable {
             throw new InvalidQueueMessageException(
                     entryId,
                     "Invalid job message at stream entry " + entryId + ": " + ex.getMessage(),
+                    message.getBody(),
                     ex);
         }
     }

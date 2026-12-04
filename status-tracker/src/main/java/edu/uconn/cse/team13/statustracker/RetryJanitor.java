@@ -30,6 +30,7 @@ import java.util.concurrent.TimeUnit;
  *       them to {@code DEAD_LETTERED} if {@code max_attempts} is exhausted.</li>
  *   <li>Recovers orphaned {@code DISPATCHED}/{@code RUNNING} jobs with no active Kubernetes pod
  *       after a configurable grace period through the same retry/DLQ policy.</li>
+ *   <li>Publishes every job it moves to {@code DEAD_LETTERED} to the dead-letter stream.</li>
  *   <li>Recovers pending {@code job_submission_outbox} entries whose Redis publish failed after
  *       MySQL persistence.</li>
  * </ul>
@@ -47,6 +48,7 @@ public final class RetryJanitor implements AutoCloseable {
     private final Duration orphanGracePeriod;
     private final Duration outboxGracePeriod;
     private final int batchSize;
+    private final DeadLetterPublisher deadLetterPublisher;
 
     private ScheduledExecutorService scheduler;
 
@@ -62,6 +64,19 @@ public final class RetryJanitor implements AutoCloseable {
                 orphanGracePeriod, outboxGracePeriod, DEFAULT_BATCH_SIZE);
     }
 
+    public RetryJanitor(
+            StatusRepository repository,
+            JobQueue jobQueue,
+            PodSource podSource,
+            RetryPolicy retryPolicy,
+            Clock clock,
+            Duration orphanGracePeriod,
+            Duration outboxGracePeriod,
+            DeadLetterPublisher deadLetterPublisher) {
+        this(repository, jobQueue, podSource, retryPolicy, clock,
+                orphanGracePeriod, outboxGracePeriod, DEFAULT_BATCH_SIZE, deadLetterPublisher);
+    }
+
     RetryJanitor(
             StatusRepository repository,
             JobQueue jobQueue,
@@ -71,6 +86,20 @@ public final class RetryJanitor implements AutoCloseable {
             Duration orphanGracePeriod,
             Duration outboxGracePeriod,
             int batchSize) {
+        this(repository, jobQueue, podSource, retryPolicy, clock, orphanGracePeriod, outboxGracePeriod,
+                batchSize, new QueueDeadLetterPublisher(repository, jobQueue, clock));
+    }
+
+    RetryJanitor(
+            StatusRepository repository,
+            JobQueue jobQueue,
+            PodSource podSource,
+            RetryPolicy retryPolicy,
+            Clock clock,
+            Duration orphanGracePeriod,
+            Duration outboxGracePeriod,
+            int batchSize,
+            DeadLetterPublisher deadLetterPublisher) {
         this.repository = Objects.requireNonNull(repository, "repository must not be null");
         this.jobQueue = Objects.requireNonNull(jobQueue, "jobQueue must not be null");
         this.podSource = Objects.requireNonNull(podSource, "podSource must not be null");
@@ -82,6 +111,8 @@ public final class RetryJanitor implements AutoCloseable {
             throw new IllegalArgumentException("batchSize must be at least 1");
         }
         this.batchSize = batchSize;
+        this.deadLetterPublisher =
+                Objects.requireNonNull(deadLetterPublisher, "deadLetterPublisher must not be null");
     }
 
     /** Starts periodic janitor cycles on a background thread. */
@@ -165,6 +196,10 @@ public final class RetryJanitor implements AutoCloseable {
                     deadLettered++;
                     logger.warn("job {} exhausted max attempts ({}); marked DEAD_LETTERED",
                             job.jobId(), job.attemptCount());
+                    deadLetterPublisher.publish(job.jobId(), job.attemptCount(),
+                            DeadLetterPublisher.attemptsExhaustedReason(job.attemptCount(),
+                                    retryPolicy.maxAttempts(job.maxAttempts()), job.lastError()),
+                            null);
                 }
                 continue;
             }
@@ -238,6 +273,13 @@ public final class RetryJanitor implements AutoCloseable {
                 recovered++;
                 logger.warn("Recovered orphaned job {} attempt {} ({} -> {})",
                         job.jobId(), job.attemptCount(), job.state(), next);
+                if (next == JobState.DEAD_LETTERED) {
+                    deadLetterPublisher.publish(job.jobId(), job.attemptCount(),
+                            DeadLetterPublisher.attemptsExhaustedReason(job.attemptCount(),
+                                    retryPolicy.maxAttempts(job.maxAttempts()),
+                                    outcome.failureReason() + ": " + outcome.lastError()),
+                            null);
+                }
             }
         }
         return recovered;
