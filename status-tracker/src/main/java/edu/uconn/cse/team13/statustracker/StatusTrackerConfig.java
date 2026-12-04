@@ -32,12 +32,17 @@ public record StatusTrackerConfig(
         Duration janitorInterval,
         Duration orphanGracePeriod,
         Duration outboxGracePeriod,
-        String deadLetterStreamKey) {
+        String deadLetterStreamKey,
+        Duration resourceSampleInterval) {
 
     public StatusTrackerConfig {
         Objects.requireNonNull(janitorInterval, "janitorInterval must not be null");
         Objects.requireNonNull(orphanGracePeriod, "orphanGracePeriod must not be null");
         Objects.requireNonNull(outboxGracePeriod, "outboxGracePeriod must not be null");
+        Objects.requireNonNull(resourceSampleInterval, "resourceSampleInterval must not be null");
+        if (resourceSampleInterval.toMillis() <= 0) {
+            throw new IllegalArgumentException("WORKLOAD_METRICS_INTERVAL_SECONDS must be positive");
+        }
         if (janitorInterval.isZero() || janitorInterval.isNegative()) {
             throw new IllegalArgumentException("JANITOR_INTERVAL_SECONDS must be positive");
         }
@@ -115,7 +120,8 @@ public record StatusTrackerConfig(
                 Duration.ofSeconds(intValue(env, "JANITOR_INTERVAL_SECONDS", DEFAULT_JANITOR_INTERVAL_SECONDS)),
                 Duration.ofSeconds(intValue(env, "ORPHAN_GRACE_SECONDS", DEFAULT_ORPHAN_GRACE_SECONDS)),
                 Duration.ofSeconds(intValue(env, "OUTBOX_GRACE_SECONDS", DEFAULT_OUTBOX_GRACE_SECONDS)),
-                env.get("REDIS_DLQ_STREAM"));
+                env.get("REDIS_DLQ_STREAM"),
+                Duration.ofSeconds(intValue(env, "WORKLOAD_METRICS_INTERVAL_SECONDS", 5)));
     }
 
     private static String required(Map<String, String> env, String primaryKey, String fallbackKey) {

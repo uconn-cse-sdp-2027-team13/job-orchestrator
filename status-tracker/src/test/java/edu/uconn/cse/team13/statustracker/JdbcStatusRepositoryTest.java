@@ -88,7 +88,20 @@ class JdbcStatusRepositoryTest {
                         ended_at DATETIME(3),
                         exit_code INT,
                         failure_reason TEXT,
+                        peak_memory_bytes BIGINT UNSIGNED,
+                        execution_duration_ms BIGINT UNSIGNED,
                         CONSTRAINT fk_attempt_job FOREIGN KEY (job_id) REFERENCES job(job_id)
+                    )""");
+            s.execute("""
+                    CREATE TABLE pod_resource_sample (
+                        job_id VARCHAR(36) NOT NULL,
+                        attempt_number INT UNSIGNED NOT NULL,
+                        pod_name VARCHAR(255) NOT NULL,
+                        sampled_at DATETIME(6) NOT NULL,
+                        cpu_nanocores BIGINT UNSIGNED NOT NULL,
+                        memory_bytes BIGINT UNSIGNED NOT NULL,
+                        PRIMARY KEY (job_id, attempt_number, pod_name, sampled_at),
+                        CONSTRAINT fk_resource_sample_job FOREIGN KEY (job_id) REFERENCES job(job_id)
                     )""");
             s.execute("""
                     CREATE TABLE pod_event (
@@ -185,6 +198,34 @@ class JdbcStatusRepositoryTest {
     }
 
     @Test
+    void persistsDistinctSamplesAndSummarizesTheCompletedPod() throws SQLException {
+        insertJob(jobId, JobState.RUNNING, 2, 3);
+        PodResourceSample first = new PodResourceSample(jobId, 2, "pod-a", T0, 250_000_000, 120_000_000);
+        repository.recordResourceSample(first);
+        repository.recordResourceSample(first);
+        repository.recordResourceSample(new PodResourceSample(
+                jobId, 2, "pod-a", T0.plusSeconds(30), 300_000_000, 125_000_000));
+        repository.recordResourceSample(new PodResourceSample(
+                jobId, 2, "pod-b", T0, 350_000_000, 160_000_000));
+        repository.recordResourceSample(new PodResourceSample(
+                jobId, 1, "pod-a", T0, 350_000_000, 180_000_000));
+
+        assertTrue(repository.completeAttempt(new AttemptOutcome(
+                jobId, 2, JobState.SUCCEEDED, "pod-a", "node-1", T0, T1, 0, null, null)));
+        repository.recordResourceSample(new PodResourceSample(
+                jobId, 2, "pod-a", T1, 350_000_000, 190_000_000));
+
+        assertEquals(3, count("pod_resource_sample"));
+        try (Connection c = dataSource.getConnection();
+             Statement statement = c.createStatement();
+             ResultSet rs = statement.executeQuery("SELECT peak_memory_bytes, execution_duration_ms FROM job_attempt")) {
+            assertTrue(rs.next());
+            assertEquals(125_000_000L, rs.getLong("peak_memory_bytes"));
+            assertEquals(300_000L, rs.getLong("execution_duration_ms"));
+        }
+    }
+
+    @Test
     void retryWaitKeepsFinishedAtEmptyAndStoresLastError() throws SQLException {
         insertJob(jobId, JobState.RUNNING, 1, 3);
 
@@ -208,11 +249,13 @@ class JdbcStatusRepositoryTest {
 
         try (Connection c = dataSource.getConnection();
              PreparedStatement ps = c.prepareStatement(
-                     "SELECT started_at, ended_at FROM job_attempt WHERE job_id = ?")) {
+                     "SELECT started_at, ended_at, peak_memory_bytes, execution_duration_ms FROM job_attempt WHERE job_id = ?")) {
             ps.setString(1, jobId.toString());
             try (ResultSet rs = ps.executeQuery()) {
                 assertTrue(rs.next());
                 assertEquals(rs.getTimestamp("ended_at"), rs.getTimestamp("started_at"));
+                assertNull(rs.getObject("peak_memory_bytes"));
+                assertNull(rs.getObject("execution_duration_ms"));
             }
         }
     }

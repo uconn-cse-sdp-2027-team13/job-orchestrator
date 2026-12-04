@@ -31,7 +31,8 @@ public final class ConsumerApplication {
 
     public static void main(String[] args) {
         ServiceLogging.initialize(logger);
-        ConsumerConfig config = ConsumerConfig.fromEnv(System.getenv());
+        var environment = System.getenv();
+        ConsumerConfig config = ConsumerConfig.fromEnv(environment);
         logger.info("Starting ConsumerApplication with stream={}, dlqStream={}, group={}, consumerName={}, "
                         + "maxConcurrentJobs={}",
                 config.streamKey(), config.deadLetterStreamKey(), config.consumerGroup(), config.consumerName(),
@@ -53,7 +54,8 @@ public final class ConsumerApplication {
                 config.k8sNamespace(),
                 config.workloadImage(),
                 config.dataHostPath(),
-                config.workloadEnvironment());
+                config.workloadEnvironment(),
+                environment);
         JobScheduler scheduler = new Fabric8JobScheduler(k8sClient, k8sConfig);
 
         ConsumerService service = createConsumerService(config, queue, scheduler, jobRepository);

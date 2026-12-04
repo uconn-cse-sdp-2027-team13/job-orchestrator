@@ -134,6 +134,11 @@ public record ConsumerConfig(
             workloadEnv.put("BATCH_SIZE", batchSize.trim());
         }
 
+        String javaOptions = env.get("WORKLOAD_JAVA_TOOL_OPTIONS");
+        if (javaOptions != null && !javaOptions.isBlank()) {
+            workloadEnv.put("JAVA_TOOL_OPTIONS", javaOptions.trim());
+        }
+
         // Pods get the same S3 settings as this service unless a WORKLOAD_ override is set.
         // WORKLOAD_S3_ENDPOINT matters most: "localhost" inside a pod is the pod itself,
         // so pods usually need a different address for RustFS than this service does.

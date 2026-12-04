@@ -23,12 +23,26 @@ public record KubernetesJobConfig(
         long activeDeadlineSeconds,
         int ttlSecondsAfterFinished) {
 
+    private static final String DEFAULT_CPU_REQUEST = "100m";
+    private static final String DEFAULT_MEMORY_REQUEST = "128Mi";
+    private static final String DEFAULT_CPU_LIMIT = "1";
+    private static final String DEFAULT_MEMORY_LIMIT = "512Mi";
+
     /** Small local-demo defaults; database settings can be supplied in environment. */
     public KubernetesJobConfig(
             String namespace, String image, String dataHostPath, Map<String, String> environment) {
+        this(namespace, image, dataHostPath, environment, Map.of());
+    }
+
+    /** Reads Kubernetes resource quantities from the consumer's environment. */
+    public KubernetesJobConfig(
+            String namespace, String image, String dataHostPath, Map<String, String> environment,
+            Map<String, String> consumerEnvironment) {
         this(namespace, image, dataHostPath, environment,
-                Map.of("cpu", new Quantity("100m"), "memory", new Quantity("128Mi")),
-                Map.of("cpu", new Quantity("1"), "memory", new Quantity("512Mi")),
+                Map.of("cpu", quantity(consumerEnvironment, "WORKLOAD_CPU_REQUEST", DEFAULT_CPU_REQUEST),
+                        "memory", quantity(consumerEnvironment, "WORKLOAD_MEMORY_REQUEST", DEFAULT_MEMORY_REQUEST)),
+                Map.of("cpu", quantity(consumerEnvironment, "WORKLOAD_CPU_LIMIT", DEFAULT_CPU_LIMIT),
+                        "memory", quantity(consumerEnvironment, "WORKLOAD_MEMORY_LIMIT", DEFAULT_MEMORY_LIMIT)),
                 3600, 3600);
     }
 
@@ -59,6 +73,17 @@ public record KubernetesJobConfig(
         }
         if (activeDeadlineSeconds <= 0 || ttlSecondsAfterFinished < 0) {
             throw new IllegalArgumentException("deadline must be positive and TTL must be non-negative");
+        }
+    }
+
+    private static Quantity quantity(Map<String, String> env, String key, String defaultValue) {
+        String value = env.get(key);
+        try {
+            Quantity quantity = new Quantity(value == null || value.isBlank() ? defaultValue : value.trim());
+            quantity.getNumericalAmount();
+            return quantity;
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalArgumentException(key + " must be a Kubernetes resource quantity", ex);
         }
     }
 }

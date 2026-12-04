@@ -2,9 +2,12 @@ package edu.uconn.cse.team13.statustracker;
 
 import io.fabric8.kubernetes.api.model.Pod;
 import io.fabric8.kubernetes.api.model.PodBuilder;
+import io.fabric8.kubernetes.api.model.Quantity;
+import io.fabric8.kubernetes.api.model.metrics.v1beta1.PodMetricsBuilder;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -81,6 +84,25 @@ class Fabric8PodSourceTest {
                 .build();
 
         assertEquals("DeadlineExceeded", Fabric8PodSource.toSnapshot(pod, "job-workload").reason());
+    }
+
+    @Test
+    void usesOnlyTheWorkloadContainerAndRejectsStaleMetrics() {
+        PodSnapshot pod = Pods.running(JOB, 2);
+        var metrics = new PodMetricsBuilder()
+                .withTimestamp(Pods.STARTED.plusSeconds(10).toString())
+                .addNewContainer().withName("sidecar").withUsage(Map.of(
+                        "cpu", new Quantity("1"), "memory", new Quantity("1Gi"))).endContainer()
+                .addNewContainer().withName("workload").withUsage(Map.of(
+                        "cpu", new Quantity("250500000n"), "memory", new Quantity("128Mi"))).endContainer()
+                .build();
+
+        assertEquals(new PodResourceSample(JOB, 2, pod.podName(), Pods.STARTED.plusSeconds(10),
+                        250_500_000, 134_217_728),
+                Fabric8PodSource.toResourceSample(pod, metrics, "workload"));
+        assertNull(Fabric8PodSource.toResourceSample(pod, metrics, "missing"));
+        metrics.setTimestamp(Pods.STARTED.minusSeconds(1).toString());
+        assertNull(Fabric8PodSource.toResourceSample(pod, metrics, "workload"));
     }
 
     @Test

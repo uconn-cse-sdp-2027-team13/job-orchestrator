@@ -10,6 +10,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.sql.Types;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Calendar;
@@ -25,7 +26,8 @@ import java.util.UUID;
  *
  * <p>Columns used: job(job_id, state, attempt_count, max_attempts, started_at, finished_at,
  * last_error, updated_at), job_attempt(job_id, attempt_number, pod_name, node_name, started_at,
- * ended_at, exit_code, failure_reason), pod_event(event_id, job_id, pod_name, event_type,
+ * ended_at, exit_code, failure_reason, peak_memory_bytes, execution_duration_ms),
+ * pod_event(event_id, job_id, pod_name, event_type,
  * pod_phase, message, observed_at), job_dead_letter_outbox(job_id, attempt, reason, exit_code,
  * dead_lettered_at). {@code event_id} auto-increments, so the latest row for a pod is found by
  * ordering on it.
@@ -33,7 +35,7 @@ import java.util.UUID;
  * <p>Every move to {@code DEAD_LETTERED} inserts a {@code job_dead_letter_outbox} row in the same
  * transaction, so a dead-letter record that fails to reach Redis is retried by the janitor.
  *
- * <p>All times are written as UTC into {@code DATETIME(3)} columns. {@code updated_at} uses the
+ * <p>All times are written as UTC into {@code DATETIME} columns. {@code updated_at} uses the
  * database clock, so the MySQL session time zone must be UTC too.
  */
 public final class JdbcStatusRepository implements StatusRepository {
@@ -52,6 +54,51 @@ public final class JdbcStatusRepository implements StatusRepository {
 
     public JdbcStatusRepository(DataSource dataSource) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource must not be null");
+    }
+
+    void recordResourceSample(PodResourceSample sample) {
+        try (Connection c = dataSource.getConnection()) {
+            c.setAutoCommit(false);
+            try {
+                // Take the same job row lock as attempt completion so its peak includes all accepted samples.
+                boolean active;
+                try (PreparedStatement ps = c.prepareStatement("""
+                        SELECT job_id FROM job
+                        WHERE job_id = ? AND attempt_count = ? AND state IN ('DISPATCHED', 'RUNNING')
+                        FOR UPDATE
+                        """)) {
+                    ps.setString(1, sample.jobId().toString());
+                    ps.setInt(2, sample.attempt());
+                    try (ResultSet rs = ps.executeQuery()) {
+                        active = rs.next();
+                    }
+                }
+                if (active) {
+                    try (PreparedStatement ps = c.prepareStatement("""
+                            INSERT INTO pod_resource_sample
+                                (job_id, attempt_number, pod_name, sampled_at, cpu_nanocores, memory_bytes)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                            ON DUPLICATE KEY UPDATE sampled_at = sampled_at
+                            """)) {
+                        ps.setString(1, sample.jobId().toString());
+                        ps.setInt(2, sample.attempt());
+                        ps.setString(3, sample.podName());
+                        setInstant(ps, 4, sample.sampledAt());
+                        ps.setLong(5, sample.cpuNanocores());
+                        ps.setLong(6, sample.memoryBytes());
+                        ps.executeUpdate();
+                    }
+                }
+                c.commit();
+            } catch (SQLException | RuntimeException ex) {
+                c.rollback();
+                throw ex;
+            } finally {
+                c.setAutoCommit(true);
+            }
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to record resource metrics for " + sample.podName(), ex);
+        }
     }
 
     @Override
@@ -155,6 +202,7 @@ public final class JdbcStatusRepository implements StatusRepository {
     public boolean completeAttempt(AttemptOutcome o) {
         return executeAttemptCompletion(
                 o,
+                false,
                 "WHERE job_id = ? AND attempt_count = ? AND state IN (?, ?)",
                 (ps, startIdx) -> {
                     ps.setString(startIdx, o.jobId().toString());
@@ -170,6 +218,7 @@ public final class JdbcStatusRepository implements StatusRepository {
         String updatedAtClause = expectedUpdatedAt == null ? "updated_at IS NULL" : "updated_at = ?";
         return executeAttemptCompletion(
                 o,
+                true,
                 "WHERE job_id = ? AND attempt_count = ? AND state = ? AND " + updatedAtClause,
                 (ps, startIdx) -> {
                     ps.setString(startIdx, o.jobId().toString());
@@ -182,7 +231,7 @@ public final class JdbcStatusRepository implements StatusRepository {
     }
 
     private boolean executeAttemptCompletion(
-            AttemptOutcome o, String whereClause, WhereBinder whereBinder) {
+            AttemptOutcome o, boolean orphaned, String whereClause, WhereBinder whereBinder) {
         boolean finishesJob = o.newState() == JobState.SUCCEEDED || o.newState() == JobState.DEAD_LETTERED;
         String sql = (finishesJob
                 ? """
@@ -215,7 +264,7 @@ public final class JdbcStatusRepository implements StatusRepository {
                     applied = ps.executeUpdate() == 1;
                 }
                 if (applied) {
-                    insertAttempt(c, o);
+                    insertAttempt(c, o, orphaned);
                     if (o.newState() == JobState.DEAD_LETTERED) {
                         String reason = firstText(o.deadLetterReason(), o.lastError(), o.failureReason());
                         insertDeadLetter(c, o.jobId(), o.attempt(), reason, o.exitCode(), o.endedAt());
@@ -555,12 +604,15 @@ public final class JdbcStatusRepository implements StatusRepository {
         }
     }
 
-    private static void insertAttempt(Connection c, AttemptOutcome o) throws SQLException {
+    private static void insertAttempt(Connection c, AttemptOutcome o, boolean orphaned) throws SQLException {
         try (PreparedStatement ps = c.prepareStatement(
                 """
                 INSERT INTO job_attempt
-                    (job_id, attempt_number, pod_name, node_name, started_at, ended_at, exit_code, failure_reason)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (job_id, attempt_number, pod_name, node_name, started_at, ended_at, exit_code, failure_reason,
+                     execution_duration_ms, peak_memory_bytes)
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, MAX(memory_bytes)
+                FROM pod_resource_sample
+                WHERE job_id = ? AND attempt_number = ? AND (? OR pod_name = ?) AND sampled_at <= ?
                 """)) {
             ps.setString(1, o.jobId().toString());
             ps.setInt(2, o.attempt());
@@ -576,6 +628,17 @@ public final class JdbcStatusRepository implements StatusRepository {
                 ps.setInt(7, o.exitCode());
             }
             ps.setString(8, truncate(o.failureReason()));
+            // Orphan recovery knows the job's first start, but has no container timestamps for this attempt.
+            if (!orphaned && o.startedAt() != null && !endedAt.isBefore(o.startedAt())) {
+                ps.setLong(9, Duration.between(o.startedAt(), endedAt).toMillis());
+            } else {
+                ps.setNull(9, Types.BIGINT);
+            }
+            ps.setString(10, o.jobId().toString());
+            ps.setInt(11, o.attempt());
+            ps.setBoolean(12, orphaned);
+            ps.setString(13, o.podName());
+            setInstant(ps, 14, endedAt);
             ps.executeUpdate();
         }
     }
