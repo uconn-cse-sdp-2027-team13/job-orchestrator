@@ -15,6 +15,8 @@ import java.util.Objects;
 
 /** Shared, read-only telemetry for HTTP and CLI. Never creates groups or consumes messages. */
 public final class StatsService implements AutoCloseable {
+    public static final String DEFAULT_DISPATCH_GROUP = "orchestrator-consumers";
+
     // One Redis-side sample avoids mixing group pending/lag from different instants.
     private static final String QUEUE_STATS = """
             local length = redis.call('XLEN', KEYS[1])
@@ -44,22 +46,43 @@ public final class StatsService implements AutoCloseable {
     private StatefulRedisConnection<String, String> connection;
 
     public StatsService(JobRepository repository, RedisCommands<String, String> redis, Map<String, String> env) {
-        this.repository = Objects.requireNonNull(repository);
-        this.redis = Objects.requireNonNull(redis);
+        this(repository, redis, env, null);
+    }
+
+    /**
+     * Allows callers whose own {@code REDIS_GROUP} is a publication group (such as the HTTP API)
+     * to pass an explicit dispatch group without colliding with {@code REDIS_GROUP}.
+     */
+    public StatsService(
+            JobRepository repository,
+            RedisCommands<String, String> redis,
+            Map<String, String> env,
+            String dispatchGroup) {
+        this.repository = Objects.requireNonNull(repository, "repository must not be null");
+        this.redis = Objects.requireNonNull(redis, "redis must not be null");
+        Objects.requireNonNull(env, "env must not be null");
         stream = setting(env, "REDIS_STREAM", "REDIS_STREAM_KEY", "jobs:stream");
-        // The API's own publication group is not the dispatch group we need to measure.
-        group = setting(env, "STATS_CONSUMER_GROUP", "REDIS_GROUP",
-                setting(env, "REDIS_CONSUMER_GROUP", null, "orchestrator-consumers"));
+        if (dispatchGroup != null && !dispatchGroup.isBlank()) {
+            group = dispatchGroup.trim();
+        } else {
+            group = setting(env, "STATS_CONSUMER_GROUP", "REDIS_GROUP",
+                    setting(env, "REDIS_CONSUMER_GROUP", null, DEFAULT_DISPATCH_GROUP));
+        }
         dlq = setting(env, "REDIS_DLQ_STREAM", null, "jobs:dlq");
         maxConcurrentJobs = RepositoryJobCapacity.configuredLimit(env);
     }
 
     public static StatsService connect(JobRepository repository, String redisUri, Map<String, String> env) {
+        return connect(repository, redisUri, env, null);
+    }
+
+    public static StatsService connect(
+            JobRepository repository, String redisUri, Map<String, String> env, String dispatchGroup) {
         RedisClient client = RedisClient.create(redisUri);
         StatefulRedisConnection<String, String> connection = null;
         try {
             connection = client.connect();
-            StatsService service = new StatsService(repository, connection.sync(), env);
+            StatsService service = new StatsService(repository, connection.sync(), env, dispatchGroup);
             service.client = client;
             service.connection = connection;
             return service;
@@ -70,9 +93,16 @@ public final class StatsService implements AutoCloseable {
         }
     }
 
+    /** Resolves the dispatch group for services whose {@code REDIS_GROUP} is not the consumer group. */
+    public static String statsOnlyDispatchGroup(Map<String, String> env) {
+        Objects.requireNonNull(env, "env must not be null");
+        return setting(env, "STATS_CONSUMER_GROUP", null, DEFAULT_DISPATCH_GROUP);
+    }
+
     public PipelineStats snapshot() {
         Map<JobState, Long> counts = repository.countJobsByState();
-        long used = counts.get(JobState.DISPATCHED) + counts.get(JobState.RUNNING);
+        long used = counts.getOrDefault(JobState.DISPATCHED, 0L)
+                + counts.getOrDefault(JobState.RUNNING, 0L);
         List<?> values = redis.eval(QUEUE_STATS, ScriptOutputType.MULTI,
                 new String[]{stream, dlq}, group);
         long length = ((Number) values.get(0)).longValue();

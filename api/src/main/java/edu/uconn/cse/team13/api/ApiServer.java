@@ -102,34 +102,38 @@ public final class ApiServer implements AutoCloseable {
     }
 
     private void handleStats(HttpExchange exchange) throws IOException {
-        String path = normalizePath(exchange.getRequestURI().getPath());
-        if (!"/api/v1/stats".equals(path) && !"/metrics".equals(path)) {
-            sendError(exchange, 404, "Not found");
-            return;
-        }
-        if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
-            exchange.getResponseHeaders().set("Allow", "GET");
-            sendError(exchange, 405, "Method not allowed");
-            return;
-        }
-        PipelineStats snapshot;
         try {
-            snapshot = stats.get();
-        } catch (RuntimeException ex) {
-            logger.warn("Could not collect pipeline stats", ex);
-            sendError(exchange, 503, "Pipeline stats unavailable");
-            return;
-        }
-        exchange.getResponseHeaders().set("Cache-Control", "no-store");
-        if ("/api/v1/stats".equals(path)) {
-            sendJson(exchange, 200, snapshot);
-        } else {
-            byte[] body = snapshot.toPrometheus().getBytes(StandardCharsets.UTF_8);
-            exchange.getResponseHeaders().set("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
-            exchange.sendResponseHeaders(200, body.length);
-            try (OutputStream output = exchange.getResponseBody()) {
-                output.write(body);
+            String path = normalizePath(exchange.getRequestURI().getPath());
+            if (!"/api/v1/stats".equals(path) && !"/metrics".equals(path)) {
+                sendError(exchange, 404, "Not found");
+                return;
             }
+            if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+                exchange.getResponseHeaders().set("Allow", "GET");
+                sendError(exchange, 405, "Method not allowed");
+                return;
+            }
+            exchange.getResponseHeaders().set("Cache-Control", "no-store");
+            PipelineStats snapshot;
+            try {
+                snapshot = stats.get();
+            } catch (RuntimeException ex) {
+                logger.warn("Could not collect pipeline stats", ex);
+                sendError(exchange, 503, "Pipeline stats unavailable");
+                return;
+            }
+            if ("/api/v1/stats".equals(path)) {
+                sendJson(exchange, 200, snapshot);
+            } else {
+                byte[] body = snapshot.toPrometheus().getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().set("Content-Type", "text/plain; version=0.0.4; charset=utf-8");
+                exchange.sendResponseHeaders(200, body.length);
+                try (OutputStream output = exchange.getResponseBody()) {
+                    output.write(body);
+                }
+            }
+        } catch (Exception ex) {
+            handleUnexpected(exchange, ex);
         }
     }
 

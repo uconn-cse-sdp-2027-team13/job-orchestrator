@@ -47,7 +47,9 @@ public final class ApiApplication {
         S3StorageClient storage = new S3StorageClient(config.storage());
 
         ApiService service = new ApiService(queue, repository, storage, new CsvDataGenerator());
-        StatsService stats = StatsService.connect(repository, config.redisUri(), System.getenv());
+        var env = System.getenv();
+        StatsService stats = StatsService.connect(
+                repository, config.redisUri(), env, StatsService.statsOnlyDispatchGroup(env));
         ApiServer server = new ApiServer(service, config.host(), config.port(), stats::snapshot);
         ScheduledExecutorService submissionWorker = Executors.newSingleThreadScheduledExecutor(
                 task -> new Thread(task, "api-submission-retry"));

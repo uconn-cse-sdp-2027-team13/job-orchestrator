@@ -3,6 +3,7 @@ package edu.uconn.cse.team13.common.stats;
 import com.zaxxer.hikari.HikariDataSource;
 import edu.uconn.cse.team13.common.db.DataSourceFactory;
 import edu.uconn.cse.team13.common.model.JobState;
+import edu.uconn.cse.team13.common.repository.JobRepository;
 import edu.uconn.cse.team13.common.repository.MysqlJobRepository;
 import io.lettuce.core.Consumer;
 import io.lettuce.core.RedisClient;
@@ -144,6 +145,39 @@ class StatsServiceTest {
             process.destroy();
             if (!process.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) process.destroyForcibly();
         }
+    }
+
+    @Test
+    void statsOnlyDispatchGroupIgnoresApiPublicationGroupAndHandlesPartialStateMap() {
+        Map<String, String> env = Map.of(
+                "REDIS_GROUP", "orchestrator-api",
+                "REDIS_CONSUMER_GROUP", "orchestrator-api");
+        JobRepository partialRepo = new JobRepository() {
+            @Override
+            public void markDispatched(UUID jobId, int attempt, String kubernetesJobName) {}
+
+            @Override
+            public int countActiveJobs() { return 0; }
+
+            @Override
+            public Map<JobState, Long> countJobsByState() {
+                return Map.of(JobState.QUEUED, 4L);
+            }
+        };
+
+        try (StatsService stats = new StatsService(
+                partialRepo,
+                fixedRedis(List.of(10L, 1L, 3L, 0L, 0L)),
+                env,
+                StatsService.statsOnlyDispatchGroup(env))) {
+            PipelineStats result = stats.snapshot();
+            assertEquals(StatsService.DEFAULT_DISPATCH_GROUP, result.redis().consumerGroup());
+            assertEquals(0L, result.concurrency().usedSlots());
+            assertEquals(4L, result.jobs().get(JobState.QUEUED));
+        }
+        assertEquals("custom-stats-group", StatsService.statsOnlyDispatchGroup(Map.of(
+                "REDIS_GROUP", "orchestrator-api",
+                "STATS_CONSUMER_GROUP", "custom-stats-group")));
     }
 
     @SuppressWarnings("unchecked")

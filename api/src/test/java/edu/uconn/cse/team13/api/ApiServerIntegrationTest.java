@@ -204,8 +204,12 @@ class ApiServerIntegrationTest {
     @Test
     void statsReturnServiceUnavailableInsteadOfFalseZeroesWhenRedisFails() throws Exception {
         statsRedisHealthy.set(false);
-        assertEquals(503, get("/api/v1/stats").statusCode());
-        assertEquals(503, get("/metrics").statusCode());
+        HttpResponse<String> statsResponse = get("/api/v1/stats");
+        HttpResponse<String> metricsResponse = get("/metrics");
+        assertEquals(503, statsResponse.statusCode());
+        assertEquals(503, metricsResponse.statusCode());
+        assertEquals("no-store", statsResponse.headers().firstValue("Cache-Control").orElseThrow());
+        assertEquals("no-store", metricsResponse.headers().firstValue("Cache-Control").orElseThrow());
     }
 
     @Test

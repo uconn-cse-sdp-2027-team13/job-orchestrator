@@ -15,9 +15,12 @@ public final class RepositoryJobCapacity implements JobCapacity {
 
     /** Shared by dispatch and telemetry so aliases, defaults and validation stay identical. */
     public static int configuredLimit(Map<String, String> env) {
-        String value = env.get("MAX_CONCURRENT_JOBS");
+        Objects.requireNonNull(env, "env must not be null");
+        String key = "MAX_CONCURRENT_JOBS";
+        String value = env.get(key);
         if (value == null || value.isBlank()) {
-            value = env.get("MAX_ACTIVE_JOBS");
+            key = "MAX_ACTIVE_JOBS";
+            value = env.get(key);
         }
         try {
             int limit = value == null || value.isBlank()
@@ -27,7 +30,7 @@ public final class RepositoryJobCapacity implements JobCapacity {
             }
             return limit;
         } catch (NumberFormatException ex) {
-            throw new IllegalArgumentException("MAX_CONCURRENT_JOBS must be an integer", ex);
+            throw new IllegalArgumentException(key + " must be an integer", ex);
         }
     }
 

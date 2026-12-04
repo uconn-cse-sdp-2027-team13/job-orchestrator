@@ -6,6 +6,7 @@ import java.time.Instant;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.Map;
+import java.util.Objects;
 
 /** On-demand snapshot. MySQL and Redis are sampled separately, not in a distributed transaction. */
 public record PipelineStats(
@@ -15,6 +16,10 @@ public record PipelineStats(
         QueueStats redis) {
 
     public PipelineStats {
+        Objects.requireNonNull(observedAt, "observedAt must not be null");
+        Objects.requireNonNull(jobs, "jobs must not be null");
+        Objects.requireNonNull(concurrency, "concurrency must not be null");
+        Objects.requireNonNull(redis, "redis must not be null");
         var copy = new EnumMap<JobState, Long>(JobState.class);
         copy.putAll(jobs);
         jobs = Collections.unmodifiableMap(copy);
