@@ -148,6 +148,7 @@ public class ConsumerService {
                 context.step("submit-job");
                 String kubernetesJobName = scheduler.submit(message);
                 context.step("mark-dispatched");
+                sleepQuietly(Duration.ofMillis(150));
                 jobRepository.markDispatched(message.jobId(), message.attempt(), kubernetesJobName);
                 context.step("acknowledge-message");
                 queue.acknowledge(queued.queueMessageId());
